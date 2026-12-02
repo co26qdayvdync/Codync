@@ -447,7 +447,7 @@ internal val Entry.botReactions: Map<String, List<String>> get() =
 /** Cancel on a turn waiting for a usage limit to reset: [busy] while it's under way. */
 internal class ResendCancel(val busy: Boolean, val cancel: () -> Unit)
 
-/** A line from the computer. ddFallback, on a failure the bot's fallbacks could have carried, opens them; continueChain, on a
+/** A line from the computer. `addFallback`, on a failure the bot's fallbacks could have carried, opens them; `continueChain`, on a
  *  chain stopped at its handoff limit, lets it go on. A notice whose own row was too large to decode keeps its stub's
  *  sentence as its line and opens the stored message when tapped, like every other stub. A turn waiting for a usage
  *  limit to reset says when it goes out again, with Cancel ([resendCancel]), and after that whether it did. */
