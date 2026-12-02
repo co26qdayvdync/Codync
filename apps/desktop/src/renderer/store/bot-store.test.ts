@@ -3,7 +3,8 @@ import ts from 'typescript'
 import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
-import type { HostClient } from '../client/host-client'
+import type { Entry } from '@shared/models'
+import type { HostClient, HostTransport } from '../client/host-client'
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier.startsWith('@shared/')) return nextResolve(new URL(`../../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
@@ -31,7 +32,15 @@ Object.assign(globalThis, {
 })
 
 const { BotStore } = await import('./bot-store.ts')
+const { HostClient: HostClientValue } = await import('../client/host-client.ts')
 const { normalizeBot } = await import('../../shared/models.ts')
+
+/** A store whose link is up on `transport`, so the computer's own answer comes back. */
+function storeWith(transport: HostTransport) {
+  const store = new BotStore({ id: 'c1', name: 'Mac', signKey: '', urls: [] }, true, () => transport, '2.55.0')
+  Object.defineProperty(store, 'live', { get: () => new HostClientValue(transport) })
+  return store
+}
 
 /** A promise the test settles after the roster has moved on. */
 function gate<T>() {
