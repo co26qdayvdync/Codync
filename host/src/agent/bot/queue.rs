@@ -575,7 +575,7 @@ impl Actor {
                     continue;
                 }
                 Some(Queued::HopLift { .. }) => {
-                    let Some(Queued::HopLift { text, refusal_id, control }) = self.queue.pop_front() else {
+                    let Some(Admitted { item: Queued::HopLift { text, refusal_id, control }, .. }) = self.queue.pop_front() else {
                         unreachable!("front is a hop-limit lift")
                     };
                     if control {

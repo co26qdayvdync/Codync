@@ -424,6 +424,7 @@ mod tests {
         assert!(hub.pause.blocked("b"), "a message that arrives after the restart is refused, not queued");
         assert_eq!(hub.pause.epoch("b"), 1, "the start is the one pause generation this bot is on");
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The Bot Manager read the default login's catalog, then another device chose a named login
     /// before its update arrived. Compare-and-save under `emit_lock` must preserve that newer choice.

@@ -599,7 +599,7 @@ impl Actor {
         let needs = goes_on.as_ref().and_then(Held::needs);
         self.hub.set_runtime(&self.id(), |runtime| {
             runtime.status =
-                if needs.is_some() { crate::hub::BotStatus::NeedsInput } else { crate::hub::BotStatus::Idle };
+                if needs.is_some() { crate::hub::BotStatus::NeedsYou } else { crate::hub::BotStatus::Idle };
             runtime.activity = needs.unwrap_or_default();
             runtime.started_at = None;
             runtime.lane = None;

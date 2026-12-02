@@ -67,8 +67,6 @@ export interface Bot {
   /** The roster section the user put it in (`Work`, `Personal`); none when absent. */
   section?: string
   hidden: boolean
-  /** Echoed by a host that has pause. Absent when that host ignored the field. */
-  paused?: boolean
   /** The computer's box for threads without a bot: an agent on its own. Never a bot to the user. */
   plain: boolean
   /** Paused by the user (or a managing bot): it answers nothing and spends nothing until it is resumed; missing from an older host reads as not paused. */

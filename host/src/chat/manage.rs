@@ -655,6 +655,12 @@ fn setup_patch(args: &Value, fallbacks: &[Fallback]) -> Result<Map<String, Value
     Ok(patch)
 }
 
+/// The model a change leaves a bot on (`stored`: its model now; none: the agent's default): the one `fields` sets,
+/// or else its own.
+fn model_after<'a>(fields: &'a Map<String, Value>, stored: Option<&'a str>) -> Option<&'a str> {
+    fields.get("model").map_or(stored, Value::as_str)
+}
+
 /// The effective model and settings a change leaves a bot on, when it touches either: the patch's
 /// own rule decides whether a new model keeps the settings sent with it or starts on its defaults.
 fn model_check(target: &BotConfig, fields: &Map<String, Value>) -> Result<Option<ModelCheck>> {

@@ -845,7 +845,15 @@ fn hop_notice_to_lead(
         "{introduction} Refusal {refusal}. Blocked bot: {} (botId {actor}). Use only the hop-limit tools. Do not use message_bot.\n{text}",
         source.name
     );
-    let mut lifetime = MessageLifetime::new(hub, &id, text, Back::Lift { opening: None }, &lead.name, 0);
+    let mut lifetime = MessageLifetime::new(
+        hub,
+        &id,
+        text,
+        Back::Lift { opening: None },
+        &lead.name,
+        hub.pause.epoch(&lead.id),
+        0,
+    );
     let exchange = Exchange { request: &id, source: &source.id, target: &lead.id, text, peer_name: None, hops: None };
     // A hop-limit lift keeps its origin, so a restart cannot restore it as an ordinary request.
     lifetime.entries.push(exchange.save_notice(hub, &lead.id, heading, true, true)?);
@@ -1053,6 +1061,7 @@ pub(super) fn on_hop_limit(
             &shown,
             Back::Lift { opening: Some(OpeningNotice { actor: turn.to_owned(), refusal }) },
             &lead.name,
+            hub.pause.epoch(&lead.id),
             0,
         );
         let exchange =
