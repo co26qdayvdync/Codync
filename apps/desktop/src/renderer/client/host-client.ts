@@ -136,6 +136,8 @@ export type HostEvent =
   | { type: 'hopReview'; enabled: boolean }
   /** *Show bot threads' status* was switched (from any device): its `hello` says it from now on. */
   | { type: 'botThreadStatus'; enabled: boolean }
+  /** *Resend when the limit resets* was switched (from any device): its `hello` says it from now on. */
+  | { type: 'autoResend'; enabled: boolean }
   /** The computer's choice of when old threads are deleted changed (from any device): its `hello` says it from now on. */
   | { type: 'threadKeepDays'; days: number }
   /** This computer's network changed (members, roles, presence, offered bots) or cloud assistants were switched. */
@@ -222,6 +224,7 @@ export function parseEvent(line: string): HostEvent | null {
       return typeof raw.name === 'string' ? { type, name: raw.name } : null
     case 'autoOrder':
     case 'botThreadStatus':
+    case 'autoResend':
       return typeof raw.enabled === 'boolean' ? { type, enabled: raw.enabled } : null
     case 'hopReview':
       return typeof raw.enabled === 'boolean' ? { type, enabled: raw.enabled } : null
@@ -327,10 +330,12 @@ export class HostClient {
     return (await this.call<{ entry: Entry }>('send', { botId, text, clientNonce, attachments, ...(pasted.length ? { pasted } : {}), ...reply, ...(call ? { call } : {}) })).entry
   }
 
-  /** Holds a message for later (`scheduleSend`); the host's sweep delivers it when its time comes. */
-  async scheduleSend(botId: string, text: string, notBefore: number, clientNonce: string, replyTo: ReplyQuote | null = null, pasted: string[] = []) {
+  /** Holds a message for later (`scheduleSend`); the host's sweep delivers it when its time comes.
+   * `expectedRev`: the revision the correction was based on, carried only when the retry corrects a row
+   * this app already holds; the host keeps a retry read-only without it. */
+  async scheduleSend(botId: string, text: string, notBefore: number, clientNonce: string, replyTo: ReplyQuote | null = null, pasted: string[] = [], expectedRev?: number) {
     const reply = replyTo ? { replyTo: replyTo.id, ...(replyTo.part ? { replyPart: replyTo.text } : {}) } : {}
-    return (await this.call<{ entry: Entry }>('scheduleSend', { botId, text, notBefore, clientNonce, ...(pasted.length ? { pasted } : {}), ...reply })).entry
+    return (await this.call<{ entry: Entry }>('scheduleSend', { botId, text, notBefore, clientNonce, ...(pasted.length ? { pasted } : {}), ...reply, ...(expectedRev !== undefined ? { expectedRev } : {}) })).entry
   }
 
   /** Edits a message that hasn't gone out: one held for later takes a new text and/or time; one waiting in

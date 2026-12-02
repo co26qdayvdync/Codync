@@ -10,6 +10,7 @@ import {
   type GroupDraft,
   type Hello,
   type LoginProfile,
+  type ModelPick,
   type ReplyQuote,
   type ScreenState,
   type SharedFile,
@@ -200,9 +201,21 @@ export class BotStore extends BotSync {
     this.perform((c) => c.call('stop', { botId }), true)
   }
 
-  /** Back to the bot's own agent from a fallback: now if it's idle, else from its next turn. The host posts the chat line. */
-  switchBack(botId: string) {
-    this.perform((c) => c.call('switchBack', { botId }), true)
+  /** Back to the head of the chain from a fallback: the bot's own agent, or with `taskId` that thread's; now if it's
+   *  idle, else from its next turn. The host posts the chat line. */
+  switchBack(botId: string, taskId?: string) {
+    this.perform((c) => c.call('switchBack', taskId ? { botId, taskId } : { botId }), true)
+  }
+
+  /** What a bot's chat runs on, picked in its message box (`setChatModel`): it becomes the bot's own, the agent it ran
+   *  on moves to the front of its fallbacks, and an idle bot moves to it now. */
+  setChatModel(botId: string, login: Login, model: ModelPick): Promise<boolean> {
+    return this.perform((c) => c.call('setChatModel', { botId, backend: login.backend, loginProfile: login.loginProfile ?? null, model }))
+  }
+
+  /** A turn waiting for a limit to reset stays as it is: its messages don't go out again. */
+  cancelResend(botId: string, taskId?: string) {
+    this.perform((c) => c.call('cancelResend', taskId ? { botId, taskId } : { botId }))
   }
 
   /** The bot's agent starts over with a fresh context; the chat stays. */
@@ -313,6 +326,16 @@ export class BotStore extends BotSync {
     return this.hello?.threadAgent === true
   }
 
+  /** A bot chat's message box picks the bot's own agent, login and model here (`setChatModel`). */
+  get picksChatModels() {
+    return this.hello?.chatModel === true
+  }
+
+  /** A thread picked onto its own agent can follow its bot again here (`setThreadModel` with `follow`). */
+  get threadsFollowBots() {
+    return this.hello?.threadFollow === true
+  }
+
   /** A thread can be renamed here (`renameWork`). */
   get renamesThreads() {
     return this.hello?.renameThreads === true
@@ -370,6 +393,18 @@ export class BotStore extends BotSync {
       await (await this.ready()).call('setHopReview', { enabled })
     } catch (e) {
       this.showHopReview(!enabled)
+      throw e
+    }
+  }
+
+  /** Shown at once, put back if the computer refuses. */
+  async setAutoResend(enabled: boolean) {
+    const before = this.autoResend
+    this.showAutoResend(enabled)
+    try {
+      await (await this.ready()).call('setAutoResend', { enabled })
+    } catch (e) {
+      if (before !== undefined) this.showAutoResend(before)
       throw e
     }
   }
@@ -514,13 +549,18 @@ export class BotStore extends BotSync {
   }
 
   /** Schedules a message for later (`scheduleSend`): the tray shows it until the host's sweep delivers it.
-   *  Resolves to whether the host took it, so the sheet keeps the draft until it did. */
-  scheduleSend(text: string, botId: string, notBefore: number, { nonce = crypto.randomUUID(), replyTo = null, pasted = [] }: { nonce?: string; replyTo?: ReplyQuote | null; pasted?: string[] } = {}): Promise<boolean> {
+   *  Resolves to whether the host took the draft as asked, and to the row it returned, so the sheet can keep
+   *  that row's revision for a later submit. `baseRev` is that captured revision. Without one the call stays
+   *  read-only: this never reads a revision out of the live mirror. */
+  scheduleSend(text: string, botId: string, notBefore: number, { nonce = crypto.randomUUID(), replyTo = null, pasted = [], baseRev }: { nonce?: string; replyTo?: ReplyQuote | null; pasted?: string[]; baseRev?: number } = {}): Promise<{ accepted: boolean; entry: Entry | null }> {
     const trimmed = text.trim()
-    if (!trimmed || this.retired) return Promise.resolve(false)
+    if (!trimmed || this.retired) return Promise.resolve({ accepted: false, entry: null })
     // Blocks the host will keep: trimmed, and still inside the message. A retry sends this whole list.
     const blocks = pasted.map((block) => block.trim()).filter((block) => block.length > 0 && trimmed.includes(block))
     this.lastSentNonce = nonce
+    // The revision is the one the sheet captured for this attempt. A retry that has none stays read-only,
+    // including the replay after a dropped link: the closure keeps this value and does not look again.
+    const expectedRev = typeof baseRev === 'number' ? baseRev : undefined
     const data: Entry['data'] = { text: trimmed, status: 'scheduled', notBefore, clientNonce: nonce }
     if (blocks.length) data.pasted = blocks
     if (replyTo) data.replyTo = replyTo
@@ -531,31 +571,26 @@ export class BotStore extends BotSync {
     this.changed()
     return (async () => {
       try {
-        const e = await this.withLink((c) => c.scheduleSend(botId, trimmed, notBefore, nonce, replyTo, blocks), true)
-        // The host answers a nonce with the row it first saved. A draft corrected after that answer was
-        // lost is written onto the same row; closing on the first draft would schedule the wrong words.
-        const covers = (row: Entry) =>
-          row.data.status === 'scheduled'
-          && row.data.text === trimmed
-          && row.data.notBefore === notBefore
-          && blocks.every((block) => (row.data.pasted ?? []).includes(block))
-        let saved = e
-        if (!covers(e)) {
-          if (e.data.status !== 'scheduled') return false
-          const applied = await this.withLink((c) => c.updateScheduled(e.botId, e.id, {
-            text: trimmed, notBefore, ...(blocks.length ? { pasted: blocks } : {}), expectedRev: e.rev,
-          }), true)
-          if (!applied) return false
-          saved = applied
-        }
-        this.upsert(saved)
+        // The host owns the retry and the correction: a nonce with a saved row is answered with that row,
+        // corrected only when the retry carries the revision the correction was based on. The desktop shows
+        // what the host says, and reports whether the host took - it never re-does host logic.
+        const e = await this.withLink((c) => c.scheduleSend(botId, trimmed, notBefore, nonce, replyTo, blocks, expectedRev), true)
+        this.upsert(e)
         this.changed()
+        // The answer counts as taken only when it is the draft as asked: a schedule carrying these words,
+        // time and pasted blocks. Anything else is the host answering read-only, so the sheet stays open.
+        const accepted =
+          e.data.status === 'scheduled' &&
+          e.data.text === trimmed &&
+          e.data.notBefore === notBefore &&
+          blocks.every((block) => (e.data.pasted ?? []).includes(block))
+        if (!accepted) return { accepted: false, entry: e }
         noteActiveDay()
-        return true
+        return { accepted: true, entry: e }
       } catch (error) {
         this.markLocal(nonce, botId, 'failed')
         this.lastError = error instanceof Error ? error.message : String(error)
-        return false
+        return { accepted: false, entry: null }
       }
     })()
   }
@@ -917,12 +952,20 @@ export class BotStore extends BotSync {
    *  recap of it; another login of the same one reopens its session where it can). */
   setThreadModel(botId: string, taskId: string, model: ThreadModel, login?: Login): Promise<boolean> {
     const agent = login ? { backend: login.backend, loginProfile: login.loginProfile ?? null } : {}
-    // One thread's saves reach the host in the order picked: a model picked right after an agent goes after it.
+    return this.queueThreadSave(botId, taskId, (c) => c.call('setThreadModel', { botId, taskId, model, ...agent }))
+  }
+
+  /** One thread's saves reach the host in the order picked: a model picked right after an agent goes after it. */
+  private queueThreadSave(botId: string, taskId: string, op: (c: HostClient) => Promise<unknown>): Promise<boolean> {
     const key = `${botId}/${taskId}`
-    const saved = (this.threadSaves.get(key) ?? Promise.resolve(true))
-      .then(() => this.perform((c) => c.call('setThreadModel', { botId, taskId, model, ...agent })))
+    const saved = (this.threadSaves.get(key) ?? Promise.resolve(true)).then(() => this.perform(op))
     this.threadSaves.set(key, saved)
     return saved
+  }
+
+  /** The thread follows its bot again: the agent, login and model picked for it go (`setThreadModel` with `follow`). */
+  followBot(botId: string, taskId: string): Promise<boolean> {
+    return this.queueThreadSave(botId, taskId, (c) => c.call('setThreadModel', { botId, taskId, follow: true }))
   }
 
   /** The save of each thread's model sent last (`botId/taskId`), which the next one waits for. */

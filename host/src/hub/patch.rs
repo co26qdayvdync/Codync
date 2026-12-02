@@ -161,12 +161,12 @@ mod tests {
     }
 
     #[test]
-    fn another_agent_works_in_its_auto_mode_unless_the_patch_picks_one() {
+    fn another_agent_keeps_the_picked_mode_unless_the_patch_picks_one() {
         let stored: BotConfig =
             serde_json::from_value(json!({"id": "a", "name": "a", "backend": "claude", "cwd": "/tmp", "mode": "plan"}))
                 .expect("a bot config");
         let mode = |patch| patched(&stored, &patch).expect("a valid patch").mode;
-        assert_eq!(mode(json!({"backend": "codex"})).as_deref(), Some("auto"), "plan is Claude's");
+        assert_eq!(mode(json!({"backend": "codex"})).as_deref(), Some("plan"), "Codex runs it as its stand-in");
         assert_eq!(mode(json!({"backend": "codex", "mode": "read-only"})).as_deref(), Some("read-only"));
         assert_eq!(mode(json!({"name": "b"})).as_deref(), Some("plan"));
     }
