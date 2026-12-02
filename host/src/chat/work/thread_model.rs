@@ -108,7 +108,7 @@ fn switch(
         hub.store.save_bot(&cfg)?;
         if hub.has_actor(&cfg.id) {
             let id = cfg.id.clone();
-            hub.send_cmd(&id, Cmd::Reconfigure(Box::new(cfg)))?;
+            hub.send_cmd(&id, Cmd::Reconfigure { base: Box::new(cfg) })?;
             return Ok(switched);
         }
         (row, cfg, switched)
@@ -238,7 +238,7 @@ mod tests {
         let mut actor = hub.attach_bot_for_test("thread-1");
 
         set_model(&hub, "b1", "i1", sonnet(), None).expect("switched");
-        let Ok(Cmd::Reconfigure(cfg)) = actor.try_recv() else { panic!("the running thread is reconfigured") };
+        let Ok(Cmd::Reconfigure { base: cfg }) = actor.try_recv() else { panic!("the running thread is reconfigured") };
         assert_eq!(
             (cfg.model.as_deref(), cfg.model_options.get("effort").map(String::as_str)),
             (Some("sonnet"), Some("high"))
@@ -407,7 +407,7 @@ mod tests {
         let mut actor = hub.attach_bot_for_test("thread-1");
         let agents = [json!({"id": "codex", "available": true, "signedIn": true})];
         set_on(&hub, "b1", "i1", opus(), Some(on("codex", None)), &agents).expect("switched");
-        let Ok(Cmd::Reconfigure(cfg)) = actor.try_recv() else { panic!("the running thread is reconfigured") };
+        let Ok(Cmd::Reconfigure { base: cfg }) = actor.try_recv() else { panic!("the running thread is reconfigured") };
         assert_eq!(cfg.backend, "codex");
         assert!(hub.store.kv_get("fallback.handoff.thread-1").is_none(), "its actor owes the recap");
     }
