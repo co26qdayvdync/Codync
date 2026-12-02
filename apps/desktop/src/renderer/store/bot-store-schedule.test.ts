@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict'
+import ts from 'typescript'
+import { existsSync, readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { test } from 'node:test'
+import type { Entry } from '@shared/models'
+import type { HostTransport } from '../client/host-client.ts'
+
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier.startsWith('@shared/')) return nextResolve(new URL(`../../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
+  if (specifier.startsWith('.') && context.parentURL && !/\.[a-z]+$/.test(specifier)) {
+    const url = new URL(`${specifier}.ts`, context.parentURL)
+    if (existsSync(url)) return nextResolve(url.href, context)
+  }
+  return nextResolve(specifier, context)
+}, load(url, context, nextLoad) {
+  if (url.endsWith('.ts')) return { format: 'module', shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext } }).outputText }
+  return nextLoad(url, context)
+} })
+
+// The window's storage, empty: no cached mirror to load.
+const storage = new Map<string, string>()
+Object.assign(globalThis, {
+  localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => void storage.set(k, v), removeItem: (k: string) => void storage.delete(k) },
+  window: { addEventListener() {}, removeEventListener() {} },
+})
+
+const { BotStore } = await import('./bot-store.ts')
+const { HostClient } = await import('../client/host-client.ts')
+
+/** A store whose host is never reached (an edit shows before the computer answers). */
+function storeOffline() {
+  const transport: HostTransport = { call: () => new Promise(() => {}), stream: () => () => {} }
+  return new BotStore({ id: 'c1', name: 'Mac', signKey: '', urls: [] }, true, () => transport, '2.55.0')
+}
+
+/** A store whose link is up on `transport`, so the computer's own answer comes back. */
+function storeWith(transport: HostTransport) {
+  const store = new BotStore({ id: 'c1', name: 'Mac', signKey: '', urls: [] }, true, () => transport, '2.55.0')
+  Object.defineProperty(store, 'live', { get: () => new HostClient(transport) })
+  return store
+}
+
+const heldEntry = (id = 'held-1', seq = 1): Entry => ({
+  id, seq, botId: 'b', rev: 1, kind: 'user', turn: 1,
+  data: { text: 'later', status: 'scheduled', notBefore: 9_999_999_999_999 }, createdAt: 0, updatedAt: 0,
+})
+
+test('retrying a failed schedule sends it again at the same time', async () => {
+  const calls: { method: string; body: unknown }[] = []
+  const saved: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 1, kind: 'user', turn: 1,
+    data: { text: 'later', status: 'scheduled', notBefore: 9_999_999_999_999, clientNonce: 'n1', pasted: ['later'] },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: (method, body) => {
+      calls.push({ method, body })
+      return Promise.resolve({ entry: saved })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  const failed: Entry = {
+    id: 'local-n1', seq: Number.MAX_SAFE_INTEGER, botId: 'b', rev: 0, kind: 'user', turn: 0,
+    data: { text: 'later', status: 'failed', notBefore: 9_999_999_999_999, clientNonce: 'n1', pasted: ['later'] },
+    createdAt: 0, updatedAt: 0,
+  }
+  store.entries.set('b', [failed])
+  store.retry(failed)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(calls[0]?.method, 'scheduleSend')
+  const body = calls[0]?.body as { notBefore?: number; clientNonce?: string; pasted?: string[] }
+  assert.equal(body.notBefore, 9_999_999_999_999)
+  assert.equal(body.clientNonce, 'n1')
+  assert.deepEqual(body.pasted, ['later'])
+  assert.equal(calls.some((c) => c.method === 'send'), false)
+  store.retire()
+})
+
+test('retrying a failed send still sends it now', async () => {
+  const calls: { method: string }[] = []
+  const transport: HostTransport = {
+    call: (method) => {
+      calls.push({ method })
+      return Promise.resolve({ entry: heldEntry('sent-now') })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  const failed: Entry = {
+    id: 'local-n2', seq: Number.MAX_SAFE_INTEGER, botId: 'b', rev: 0, kind: 'user', turn: 0,
+    data: { text: 'now', status: 'failed', clientNonce: 'n2' },
+    createdAt: 0, updatedAt: 0,
+  }
+  store.entries.set('b', [failed])
+  store.retry(failed)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(calls[0]?.method, 'send')
+  store.retire()
+})
+
+test('scheduleSend sends pasted blocks with the held message', async () => {
+  const calls: { method: string; body: unknown }[] = []
+  const transport: HostTransport = {
+    call: (method, body) => {
+      calls.push({ method, body })
+      return Promise.resolve({ entry: heldEntry() })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  await store.scheduleSend('see PASTE', 'b', 9_999_999_999_999, { pasted: ['PASTE'] })
+  const body = calls[0]?.body as { pasted?: string[] }
+  assert.equal(calls[0]?.method, 'scheduleSend')
+  assert.deepEqual(body.pasted, ['PASTE'])
+  store.retire()
+})
+
+test('a corrected retry writes the new draft onto the row the first schedule saved', async () => {
+  const calls: { method: string; body: unknown }[] = []
+  const first: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 1, kind: 'user', turn: 1,
+    data: { text: 'original', status: 'scheduled', notBefore: 1_000, clientNonce: 'n1' },
+    createdAt: 0, updatedAt: 0,
+  }
+  const corrected: Entry = {
+    ...first, rev: 2,
+    data: { ...first.data, text: 'corrected', notBefore: 9_999_999_999_999 },
+  }
+  const transport: HostTransport = {
+    call: (method, body) => {
+      calls.push({ method, body })
+      if (method === 'scheduleSend') return Promise.resolve({ entry: first })
+      if (method === 'updateScheduled') return Promise.resolve({ entry: corrected })
+      return Promise.reject(new Error(method))
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  assert.equal(await store.scheduleSend('corrected', 'b', 9_999_999_999_999, { nonce: 'n1' }), true)
+  assert.deepEqual(calls.map((call) => call.method), ['scheduleSend', 'updateScheduled'])
+  const patch = calls[1]?.body as { text?: string; notBefore?: number; expectedRev?: number }
+  assert.equal(patch.text, 'corrected')
+  assert.equal(patch.notBefore, 9_999_999_999_999)
+  assert.equal(patch.expectedRev, 1)
+  assert.equal(store.entries.get('b')?.[0]?.data.text, 'corrected', 'the sheet closes on the corrected row')
+  store.retire()
+})
+
+test('a retry whose saved row already matches does not write it again', async () => {
+  const calls: string[] = []
+  const saved: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 1, kind: 'user', turn: 1,
+    data: { text: 'see COPIED', status: 'scheduled', notBefore: 9_999_999_999_999, pasted: ['COPIED'] },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: (method) => {
+      calls.push(method)
+      return Promise.resolve({ entry: saved })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  assert.equal(
+    await store.scheduleSend('see COPIED', 'b', 9_999_999_999_999, { nonce: 'n1', pasted: [' COPIED '] }),
+    true,
+  )
+  assert.deepEqual(calls, ['scheduleSend'])
+  store.retire()
+})
+
+test('a corrected retry of a message that already fired stays open', async () => {
+  const calls: string[] = []
+  const fired: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 3, kind: 'user', turn: 1,
+    data: { text: 'original', status: 'sent', notBefore: 1_000, clientNonce: 'n1' },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: (method) => {
+      calls.push(method)
+      return Promise.resolve({ entry: fired })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  assert.equal(await store.scheduleSend('corrected', 'b', 9_999_999_999_999, { nonce: 'n1' }), false)
+  assert.deepEqual(calls, ['scheduleSend'], 'a fired row is not rewritten')
+  store.retire()
+})
+
+test('an identical retry of a cancelled schedule stays open', async () => {
+  const calls: string[] = []
+  const cancelled: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 4, kind: 'user', turn: 1,
+    data: { text: 'same', status: 'cancelled', removed: true, notBefore: 9_999_999_999_999, clientNonce: 'n1' },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: (method) => {
+      calls.push(method)
+      return Promise.resolve({ entry: cancelled })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  assert.equal(await store.scheduleSend('same', 'b', 9_999_999_999_999, { nonce: 'n1' }), false)
+  assert.deepEqual(calls, ['scheduleSend'], 'echoing a cancelled row is not a schedule')
+  store.retire()
+})
+
+test('editing and clearing a schedule send the pasted blocks from the sheet', async () => {
+  const calls: { method: string; body: unknown }[] = []
+  const held = heldEntry()
+  const transport: HostTransport = {
+    call: (method, body) => {
+      calls.push({ method, body })
+      return Promise.resolve({ entry: { ...held, rev: 2, data: { ...held.data, pasted: ['COPIED'] } } })
+    },
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [held])
+  assert.equal(await store.updateScheduled(held, { text: 'see COPIED', pasted: [' COPIED '] }), true)
+  assert.equal(await store.sendScheduledNow(held, 'see COPIED', ['COPIED']), true)
+  const edited = calls[0]?.body as { pasted?: string[]; text?: string }
+  const cleared = calls[1]?.body as { pasted?: string[]; text?: string }
+  assert.equal(calls[0]?.method, 'updateScheduled')
+  assert.deepEqual(edited.pasted, ['COPIED'])
+  assert.equal(calls[1]?.method, 'sendScheduledNow')
+  assert.deepEqual(cleared.pasted, ['COPIED'])
+  assert.equal(cleared.text, 'see COPIED')
+  store.retire()
+})
+
+test('editing a schedule below the loaded window updates its held copy, not the transcript', () => {
+  const store = storeOffline()
+  const held = heldEntry()
+  const newer: Entry = { ...held, id: 'newer', seq: 100, rev: 5, data: { text: 'newest in the loaded window', status: 'sent' } }
+  store.entries.set('b', [newer])
+  ;(store as unknown as { hello: unknown }).hello = { version: '2.55.0', scheduleSend: true, held: [held] }
+
+  store.updateScheduled(held, { text: 'edited outside the window', notBefore: 8_888_888_888_888 })
+
+  assert.deepEqual(
+    store.hello?.held?.map((e) => [e.data.text, e.data.notBefore]),
+    [['edited outside the window', 8_888_888_888_888]],
+    'the tray shows the edit',
+  )
+  assert.deepEqual(store.entries.get('b'), [newer], 'the old row does not open a gap in history paging')
+  store.retire()
+})
+
+test("the computer's own answer for a below-window edit goes to the held copy too", async () => {
+  const held = heldEntry()
+  const newer: Entry = { ...held, id: 'newer', seq: 100, rev: 5, data: { text: 'newest in the loaded window', status: 'sent' } }
+  const saved: Entry = { ...held, rev: 2, data: { ...held.data, text: 'saved outside the window' } }
+  const transport: HostTransport = {
+    call: (method) => (method === 'updateScheduled' ? Promise.resolve({ entry: saved }) : new Promise(() => {})),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [newer])
+  ;(store as unknown as { hello: unknown }).hello = { version: '2.55.0', scheduleSend: true, held: [held] }
+
+  store.updateScheduled(held, { text: 'saved outside the window' })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  assert.deepEqual(store.entries.get('b'), [newer], 'the answer does not open a gap either')
+  assert.equal(store.hello?.held?.[0]?.data.text, 'saved outside the window', 'the tray shows what the host saved')
+  store.retire()
+})
+
+test('a refused below-window edit puts the held copy back', async () => {
+  const held = heldEntry()
+  const newer: Entry = { ...held, id: 'newer', seq: 100, rev: 5, data: { text: 'newest in the loaded window', status: 'sent' } }
+  const transport: HostTransport = {
+    call: () => Promise.reject(new Error('the scheduled time must be at least 30 seconds out')),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [newer])
+  ;(store as unknown as { hello: unknown }).hello = { version: '2.55.0', scheduleSend: true, held: [held] }
+
+  store.updateScheduled(held, { notBefore: 1_000 })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  assert.equal(store.hello?.held?.[0]?.data.notBefore, held.data.notBefore, 'the tray goes back to the saved time')
+  assert.deepEqual(store.entries.get('b'), [newer])
+  assert.match(store.lastError ?? '', /at least 30 seconds/)
+  store.retire()
+})
+
+test('an edit resolves to whether the host took it, so the sheet knows to stay open', async () => {
+  const held = heldEntry()
+  const saved: Entry = { ...held, rev: 2, data: { ...held.data, text: 'saved' } }
+  const transport: HostTransport = {
+    call: (method, body) =>
+      method === 'updateScheduled' && (body as { text?: string }).text === 'saved'
+        ? Promise.resolve({ entry: saved })
+        : Promise.reject(new Error('that message changed underneath you; take another look')),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [held])
+
+  assert.equal(await store.updateScheduled(held, { text: 'saved' }), true, 'the host took the words')
+  assert.equal(await store.updateScheduled(held, { text: 'refused' }), false, 'a refusal is reported, not closed over')
+  store.retire()
+})
+
+test('cancelling a schedule below the loaded window takes it back without touching the transcript', async () => {
+  const held = heldEntry()
+  const newer: Entry = { ...held, id: 'newer', seq: 100, rev: 5, data: { text: 'newest in the loaded window', status: 'sent' } }
+  // The host refuses: the message fired under the tray row.
+  const transport: HostTransport = {
+    call: () => Promise.reject(new Error("that message isn't scheduled any more")),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [newer])
+  ;(store as unknown as { hello: unknown }).hello = { version: '2.55.0', scheduleSend: true, held: [held] }
+
+  store.cancelScheduled(held)
+  assert.deepEqual(store.hello?.held, [], 'the tray takes it back at once')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  assert.deepEqual(store.entries.get('b'), [newer], 'neither the cancel nor its undo opens a gap')
+  assert.deepEqual(store.hello?.held, [held], 'a failed cancel puts the held copy back')
+  assert.match(store.lastError ?? '', /isn't scheduled any more/)
+  store.retire()
+})
+
+test('editing a schedule in the loaded window still shows on its row', () => {
+  const store = storeOffline()
+  const waiting: Entry = { ...heldEntry('waiting', 100), data: { text: 'first draft', status: 'queued' } }
+  store.entries.set('b', [waiting])
+  ;(store as unknown as { hello: unknown }).hello = { version: '2.55.0', scheduleSend: true, held: [] }
+
+  store.updateScheduled(waiting, { text: 'held and edited', notBefore: 8_888_888_888_888 })
+
+  const row = store.entries.get('b')?.find((e) => e.id === 'waiting')
+  assert.equal(row?.data.text, 'held and edited')
+  assert.equal(row?.data.status, 'scheduled', 'a queued message given a time shows as held at once')
+  assert.deepEqual(store.hello?.held ?? [], [], 'a row in the transcript is not duplicated into the tray')
+  store.retire()
+})

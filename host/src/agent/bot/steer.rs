@@ -282,6 +282,82 @@ impl Actor {
         }
     }
 
+    /// `updateScheduled` on a message still waiting in the live queue: its text changes where it waits, or it
+    /// leaves the queue to fire at its time (`chat::schedule`). One already with the agent (`steer`) goes out
+    /// as asked: the store then says what became of it. A hold that finds nothing to do changes nothing and
+    /// tells the caller, so the API can refuse the optimistic edit.
+    pub(super) fn hold(
+        &mut self,
+        entry_id: &str,
+        text: Option<&str>,
+        not_before: Option<i64>,
+        expected_rev: Option<i64>,
+    ) -> Result<()> {
+        if self.steers_in_flight.contains_key(entry_id) {
+            tracing::warn!(bot = %self.cfg.id, entry = entry_id, "a hold arrived for a message already with the agent");
+            return Err(anyhow!("that message isn't waiting any more"));
+        }
+        let Some(at) = self.queued_at(entry_id) else {
+            tracing::warn!(bot = %self.cfg.id, entry = entry_id, "a hold arrived for a message no longer queued");
+            return Err(anyhow!("that message isn't waiting any more"));
+        };
+        // The store row first: if the row can't be read or written, the message stays live-queued rather
+        // than falling out of both paths — a write that doesn't land (the row is gone, or the write
+        // errored) leaves the queue row exactly where it was.
+        let mut wrote = false;
+        let saved = match self.hub.edit_entry(entry_id, |cur| {
+            if expected_rev.is_some_and(|rev| rev != cur.rev) {
+                return Ok(false);
+            }
+            if let Some(t) = text {
+                crate::chat::messages::set_text(&mut cur.data, t);
+            }
+            if let Some(at) = not_before {
+                cur.data["status"] = json!("scheduled");
+                cur.data["notBefore"] = json!(at);
+            }
+            // An edit decides the routing too: `/side` is answered off to the side, as a message typed now or
+            // a fired schedule is, not handed to the bot as the user's turn.
+            if crate::chat::messages::is_side(&self.cfg, &cur.data) {
+                cur.data["side"] = true.into();
+            } else if let Some(o) = cur.data.as_object_mut() {
+                o.remove("side");
+            }
+            wrote = true;
+            Ok(true)
+        }) {
+            Ok(saved) if wrote => saved,
+            Ok(_) => {
+                tracing::warn!(bot = %self.cfg.id, entry = entry_id, "a hold arrived for a message changed since it was read");
+                return Err(anyhow!("that message changed underneath you; take another look"));
+            }
+            Err(error) => {
+                tracing::warn!(bot = %self.cfg.id, entry = entry_id, error = format!("{error:#}"), "a hold found no store row; the message stays live-queued");
+                return Err(anyhow!("that message isn't waiting any more"));
+            }
+        };
+        // A message held for later leaves the live queue now. A live one edited into `/side` does too: its
+        // answer comes from the side path, never from the queue the bot's next turn drains.
+        let aside = not_before.is_none() && saved.data["side"] == true;
+        if not_before.is_some() || aside {
+            self.queue.remove(at);
+        } else if text.is_some() {
+            // The queue's copy is the prompt `Cmd::Send` built: its message id, the note it
+            // answers, an expanded `/skill` and its files' paths. An edit rebuilds that from the
+            // row that landed rather than replacing all of it with the sheet's bare text.
+            let prompt = crate::chat::prompt::of_entry(&self.hub, &self.cfg, &saved);
+            if let Some(Queued::User { text: waiting, .. }) = self.queue.get_mut(at) {
+                prompt.clone_into(waiting);
+            }
+        }
+        if aside && let Err(error) = crate::chat::messages::hand_on(&self.hub, &self.cfg, &saved) {
+            tracing::warn!(bot = %self.cfg.id, entry = entry_id, error = format!("{error:#}"), "couldn't answer a queued /side question");
+        }
+        // The roster previews the chat's newest message.
+        self.hub.emit_bot(&self.cfg.id);
+        Ok(())
+    }
+
     /// Deletes the files of a message (its saved `data`) that never went out.
     fn delete_uploads(&self, data: &Value) {
         let ids: Vec<String> = data["attachments"]
