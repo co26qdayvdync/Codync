@@ -254,3 +254,41 @@ test('a pause that throws after a newer event leaves that row', async () => {
   assert.equal(store.bots.get('b')?.paused, true)
   assert.equal(store.bots.get('b')?.rev, 8)
 })
+
+test('a schedule retry drops the optimistic row when the saved id is already in the list', async () => {
+  const notBefore = 9_999_999_999_999
+  const saved: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 4, kind: 'user', turn: 0,
+    data: { text: 'later', status: 'scheduled', notBefore, clientNonce: 'n1' },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: () => Promise.resolve({ entry: saved }),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  store.entries.set('b', [saved])
+  await store.scheduleSend('later', 'b', notBefore, { nonce: 'n1' })
+  const rows = store.entries.get('b') ?? []
+  assert.equal(rows.some((entry) => entry.id === 'local-n1'), false)
+  assert.equal(rows.filter((entry) => entry.id === 'saved').length, 1)
+  store.retire()
+})
+
+test('the first schedule save replaces the optimistic row', async () => {
+  const notBefore = 9_999_999_999_999
+  const saved: Entry = {
+    id: 'saved', seq: 2, botId: 'b', rev: 1, kind: 'user', turn: 0,
+    data: { text: 'later', status: 'scheduled', notBefore, clientNonce: 'n2' },
+    createdAt: 0, updatedAt: 0,
+  }
+  const transport: HostTransport = {
+    call: () => Promise.resolve({ entry: saved }),
+    stream: () => () => {},
+  }
+  const store = storeWith(transport)
+  await store.scheduleSend('later', 'b', notBefore, { nonce: 'n2' })
+  const rows = store.entries.get('b') ?? []
+  assert.deepEqual(rows.map((entry) => entry.id), ['saved'])
+  store.retire()
+})
