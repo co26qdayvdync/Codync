@@ -152,6 +152,8 @@ impl Hub {
         crate::workflows::clear_bot(self, id);
         let had_rows =
             !crate::store::is_thread_id(id) && crate::access::forget(&self.store, crate::access::Kind::Cloud, id)?;
+        // Its turn is over for good. What the hop limit kept for it goes after the row is really gone (below): a
+        // delete that fails returns early, and a bot still in the store must keep the reset it was approved.
         self.end_turn(id);
         self.ceilings.set(id, codync_network::Access::Allow);
         crate::chat::group::stop(self, id);
@@ -168,6 +170,9 @@ impl Hub {
                 let _ = self.events.send(deleted);
             }
         }
+        // The row is gone for good, so nothing may open a lift for it again: drop what the hop limit kept, or the map
+        // grows one entry per bot that ever ran for the life of the process.
+        self.team.forget(id);
         crate::chat::work::forget(self, id);
         if had_rows {
             crate::access::api::applied(self);
