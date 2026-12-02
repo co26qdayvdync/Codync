@@ -31,6 +31,14 @@ internal suspend fun AppStore.loadThread(botId: String, threadId: String) {
     }
 }
 
+/**
+ * One more thread chat shows [threadId] (the same thread can show under its bot's details over it). Its [botId]'s chat
+ * stays resident while the thread is open, so a card the thread put there (an approval past the preview) is reachable.
+ */
+internal fun AppStore.watchThread(botId: String, threadId: String) {
+    if (threadViews.watch(botId, threadId)) contextScope.launch { refresh() }
+}
+
 /** Asks the computer to look a shown thread's pull request up again (it keeps to once a minute): it comes in the bot's
  *  `work[].pr` and in the answer, which an older thread (past `work`) shows. Null without an answer: offline, or a
  *  computer from before pull requests, which doesn't know the call. */
@@ -39,12 +47,18 @@ internal suspend fun AppStore.refreshThreadPr(botId: String, threadId: String): 
     catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { null }
 
-/** One more thread chat holds [threadId]'s transcript (the same thread can show under its bot's details over it). */
-internal fun AppStore.watchThread(threadId: String) = threadViews.open(threadId)
-
-/** A thread chat of [threadId] closed: its transcript is let go once none holds it. */
-internal fun AppStore.closeThread(threadId: String) {
-    if (threadViews.close(threadId)) mutableState.update { it.copy(threadEntries = it.threadEntries - threadId) }
+/**
+ * A thread chat of [threadId] closed. Its owner stays held while another view or another of its threads is open; its
+ * transcript is let go only when this thread's last view closes.
+ */
+internal fun AppStore.closeThread(botId: String, threadId: String) {
+    if (!threadViews.close(botId, threadId)) return
+    // The last thread and view are gone, and its chat is not the open one: its extra rows go back to the preview with
+    // the paging stop that described them. Otherwise reopening the thread would trust a Complete/MemoryFull marker
+    // while the older rows it needs are no longer loaded.
+    if (botId !in residents.full(state.value.selectedBot)) reclaimChat(botId)
+    mutableState.update { it.copy(threadEntries = it.threadEntries - threadId) }
+    contextScope.launch { refresh() }
 }
 
 /** A thread chat of [threadId] came on screen: it is read while it stays, as a chat is, and its white or red dot goes

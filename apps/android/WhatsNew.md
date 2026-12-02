@@ -20,17 +20,19 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - Mac/Linux 更新註明 bot 不斷線；分頁通知點變小；載入改用 Codync 點陣圖示。
 - 關閉「依電腦分組」時，可跨電腦拖曳排序 bot。
 - 移除的連接器或技能不再顯示已加入。
+- 很長的訊息改顯示短佔位、不整則載入，以免用盡記憶體；點一下看前段，全文仍在裝置上。
 ### en-US
 - Group by status replaces Sort by status.
-- Chats link project agent settings (.mcp.json, CLAUDE.md…) live again.
-- Bot threads hide status by default; toggle in Threads filter.
-- Threads: plan usage ring, Try again, … menu with Rename.
-- Tasks near a limit say why, with Start anyway.
+- Chats link .mcp.json and CLAUDE.md live.
+- Bot threads hide status; toggle in Threads.
+- Threads: usage ring, Try again, Rename.
+- Limit waits say why, with Start anyway.
 - New setting: Slow down near limit.
-- Effort slider: visible track, haptic ticks.
-- Android ≤12 artifact fix; Mac/Linux updates keep bots running.
-- Smaller tab dots, dot orb loader, cross-computer bot drag.
+- Effort slider: visible track and haptics.
+- Android ≤12 artifacts open; updates keep bots up.
+- Smaller tab dots, orb loader, cross-computer drag.
 - Removed connectors and skills lose Added.
+- Tap a long message placeholder to read its start.
 
 ## 2.56.0
 ### zh-Hant
