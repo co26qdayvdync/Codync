@@ -838,7 +838,7 @@ async fn a_message_handled_after_the_delete_leaves_no_entry() {
     let lane = Lane::main("b");
     let entry = f.hub.add_entry(&lane, EntryKind::User, f.hub.store.max_turn("b") + 1, &json!({"text": "hello"}));
     // The actor's task doesn't run while this current-thread test does, so both commands wait in its channel.
-    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "hello".into() }).unwrap();
+    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "hello".into(), arrived_epoch: 0, arrived_blocked: false }).unwrap();
     // Handled after the message, so an answer says the message before it was taken (sent or dropped).
     let (reply, handled) = tokio::sync::oneshot::channel();
     f.hub.send_cmd("b", Cmd::SendToUser { text: "marker".into(), quote: None, reply }).unwrap();
@@ -867,7 +867,7 @@ async fn a_message_queued_behind_the_turn_of_a_bot_deleted_meanwhile_starts_no_t
     // The message the user sends while b works: accepted for a live bot, it waits in the actor's queue behind the turn.
     let lane = Lane::main("b");
     let entry = f.hub.add_entry(&lane, EntryKind::User, f.hub.store.max_turn("b") + 1, &json!({"text": "second"}));
-    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "second".into() }).unwrap();
+    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "second".into(), arrived_epoch: 0, arrived_blocked: false }).unwrap();
     // An answer to a command sent behind it says the actor took that message while the bot was still there.
     let (reply, taken) = tokio::sync::oneshot::channel();
     f.hub.send_cmd("b", Cmd::SendToUser { text: "marker".into(), quote: None, reply }).unwrap();
@@ -901,7 +901,7 @@ async fn a_failed_row_read_lets_the_queued_batch_run() {
     // Queued behind the running turn, as a message accepted while the bot was live is.
     let lane = Lane::main("b");
     let entry = f.hub.add_entry(&lane, EntryKind::User, f.hub.store.max_turn("b") + 1, &json!({"text": "second"}));
-    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "second".into() }).unwrap();
+    f.hub.send_cmd("b", Cmd::Send { lane, entry_id: entry.unwrap().id, text: "second".into(), arrived_epoch: 0, arrived_blocked: false }).unwrap();
     let (reply, taken) = tokio::sync::oneshot::channel();
     f.hub.send_cmd("b", Cmd::SendToUser { text: "marker".into(), quote: None, reply }).unwrap();
     let _ = taken.await.unwrap();
@@ -935,7 +935,7 @@ async fn a_steers_answer_handled_after_the_delete_leaves_no_entry() {
     let lane = Lane::main(&bot);
     let queued = f.hub.add_entry(&lane, EntryKind::User, f.hub.store.max_turn(&bot) + 1, &json!({"text": "second"}));
     let entry = queued.unwrap();
-    f.hub.send_cmd(&bot, Cmd::Send { lane, entry_id: entry.id.clone(), text: "second".into() }).unwrap();
+    f.hub.send_cmd(&bot, Cmd::Send { lane, entry_id: entry.id.clone(), text: "second".into(), arrived_epoch: 0, arrived_blocked: false }).unwrap();
     f.hub.send_cmd(&bot, Cmd::Steer { entry_id: entry.id }).unwrap();
     // The agent has the steer: the delete's writes run before it answers.
     f.until_named("the agent takes the steer", || f.asked(&bot, "_session/steering") == 1).await;

@@ -46,10 +46,8 @@ pub(crate) fn patched(stored: &BotConfig, patch: &Value) -> Result<BotConfig> {
     if (cfg.model != stored.model || cfg.backend != stored.backend) && patch.get("modelOptions").is_none() {
         cfg.model_options.clear();
     }
-    // Modes, to one agent: on another, a picked mode becomes its Auto mode, as the apps do it.
-    if cfg.backend != stored.backend && patch.get("mode").is_none() {
-        cfg.mode = codync_agent::modes::on_other_agent(cfg.mode.as_deref());
-    }
+    // A mode stays the id the bot picked. Another agent runs that id as its own stand-in
+    // (`codync_agent::modes::switch`); rewriting it to Auto here would drop the id the stand-in reads.
     // An older app sends the bool it knows: on keeps Always, off is Off.
     if patch.get("worktreeMode").is_none()
         && let Some(on) = patch.get("threadWorktrees").and_then(Value::as_bool)
