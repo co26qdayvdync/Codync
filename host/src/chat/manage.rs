@@ -13,7 +13,7 @@ use crate::routines::{Folder, Trigger};
 use crate::store::{AVATAR_COLORS, AVATAR_SHAPES, BotConfig, EntryKind, Fallback, Lane};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -101,6 +101,15 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// What a change leaves a bot's model on when it touches the model or its settings, after the
+/// patch's own rule has run (a new model without explicit settings starts on its defaults).
+struct ModelCheck {
+    backend: String,
+    login_profile: Option<String>,
+    model: Option<String>,
+    options: BTreeMap<String, String>,
+}
 
 pub fn tools() -> Value {
     let mut setup = json!({
@@ -646,10 +655,19 @@ fn setup_patch(args: &Value, fallbacks: &[Fallback]) -> Result<Map<String, Value
     Ok(patch)
 }
 
-/// The model a change leaves a bot on (`stored`: its model now; none: the agent's default): the one `fields` sets,
-/// or else its own.
-fn model_after<'a>(fields: &'a Map<String, Value>, stored: Option<&'a str>) -> Option<&'a str> {
-    fields.get("model").map_or(stored, Value::as_str)
+/// The effective model and settings a change leaves a bot on, when it touches either: the patch's
+/// own rule decides whether a new model keeps the settings sent with it or starts on its defaults.
+fn model_check(target: &BotConfig, fields: &Map<String, Value>) -> Result<Option<ModelCheck>> {
+    if !fields.contains_key("model") && !fields.contains_key("modelOptions") {
+        return Ok(None);
+    }
+    let cfg = crate::hub::patched(target, &Value::Object(fields.clone()))?;
+    Ok(Some(ModelCheck {
+        backend: cfg.backend,
+        login_profile: cfg.login_profile,
+        model: cfg.model,
+        options: cfg.model_options,
+    }))
 }
 
 /// `routines` for `bot` (empty for a new one), checked the way `save_routine` checks them, with a line for each on the

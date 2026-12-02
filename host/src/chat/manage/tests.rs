@@ -163,8 +163,8 @@ async fn a_model_change_cards_and_records_the_settings_it_clears() {
 }
 
 /// #395: a manager sets a bot's model settings (effort…) the way it sets its model; a card shows them. Checking a
-/// value against the agent's model list (`acp::models::check_options`) starts the agent, so the calls here set them empty
-/// and the model they'd be checked against is picked by `model_after`.
+/// value against the agent's model list (`acp::models::check_options`) starts the agent, so the calls here set them empty;
+/// `a_model_change_checks_the_options_the_patch_will_leave` covers which effective settings that check receives.
 #[tokio::test]
 async fn a_manager_sets_a_bots_reasoning_effort() {
     let dir = std::env::temp_dir().join(format!("codync-manage-{}", uuid::Uuid::new_v4()));
@@ -457,6 +457,26 @@ async fn list_models_does_not_list_a_custom_commands_bot_as_the_stock_agent() {
     let refused = call(&hub, "lead", "list_models", &json!({"botId": "custom"})).await.unwrap_err().to_string();
     assert!(refused.contains("custom command"), "{refused}");
     std::fs::remove_dir_all(&dir).unwrap();
+
+#[test]
+fn a_model_change_checks_the_options_the_patch_will_leave() {
+    let target: BotConfig = serde_json::from_value(json!({"id": "dev", "name": "dev", "backend": "claude",
+        "model": "opus", "modelOptions": {"effort": "low"}}))
+    .unwrap();
+    let check = |args: Value| {
+        let fields = setup_patch(&args, &[]).unwrap();
+        model_check(&target, &fields).unwrap()
+    };
+    assert!(check(json!({"name": "Renamed"})).is_none(), "no model change: no catalog read");
+    let model_only = check(json!({"model": "sonnet"})).expect("a model change");
+    assert_eq!(model_only.model.as_deref(), Some("sonnet"));
+    assert!(model_only.options.is_empty(), "the new model starts on its own defaults");
+    let explicit = check(json!({"model": "sonnet", "modelOptions": {"effort": "high"}})).expect("a model change");
+    assert_eq!(explicit.options.get("effort").map(String::as_str), Some("high"));
+    let options_only = check(json!({"modelOptions": {"effort": "high"}})).expect("a settings change");
+    assert_eq!(options_only.model.as_deref(), Some("opus"), "checked against the bot's own model");
+    assert_eq!(options_only.options.get("effort").map(String::as_str), Some("high"));
+}
 }
 
 #[tokio::test]
