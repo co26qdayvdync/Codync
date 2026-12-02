@@ -68,7 +68,8 @@ pub(super) fn chat(buf: &mut Buffer, r: Rect, app: &mut App, narrow: bool) {
         );
         put(buf, x, r.y, room, &format!("{agent} · {cwd} · {mode}{fast}{paused}"), t.secondary);
     } else if let Some(title) = super::fallbacks::chat_step_title(app, &b) {
-        put(buf, x, r.y, room, &truncate(&title, usize::from(room)), t.secondary);
+        let paused = if b.paused { format!(" · {}", tr("Paused")) } else { String::new() };
+        put(buf, x, r.y, room, &truncate(&format!("{title}{paused}"), usize::from(room)), t.secondary);
     }
     let mut top = r.y + 1;
     if !narrow {
