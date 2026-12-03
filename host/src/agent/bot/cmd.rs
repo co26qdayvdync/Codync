@@ -166,6 +166,13 @@ pub enum Cmd {
         paused: bool,
         pause_epoch: u64,
     },
+    /// The user rewound the chat to their message `entry_id` (`rewind`), with the bot's folder when `folder`. The
+    /// reply carries the message's text for their message box.
+    Rewind {
+        entry_id: String,
+        folder: bool,
+        reply: tokio::sync::oneshot::Sender<Result<super::Rewound>>,
+    },
     /// The user wants the bot's own agent again (`switchBack`).
     SwitchBack,
     /// A voice call ended (`chat::calls`): its replies show in the chat again, and dreaming reads it.

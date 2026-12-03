@@ -106,7 +106,11 @@ pub async fn serve(bot: String, port: u16, server: Server) -> Result<()> {
         }
         Server::Chat => {
             let chat = ChatOf::of(&bot);
-            ("codync-chat", crate::chat::outbox::instructions(chat != ChatOf::Bot), chat_tools(chat))
+            let told = match chat {
+                ChatOf::Bot => crate::chat::outbox::BOT_SERVER.to_owned(),
+                ChatOf::Thread | ChatOf::Room => crate::chat::outbox::instructions(true),
+            };
+            ("codync-chat", told, chat_tools(chat))
         }
         // Listed per `tools/list`: the five lift tools follow this bot's hop-review and open-lift state.
         Server::Team => ("codync-team", crate::chat::team::INSTRUCTIONS.to_owned(), Value::Null),

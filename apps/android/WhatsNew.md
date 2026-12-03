@@ -7,26 +7,25 @@ released version's section; a version without one gets the PRs' "What's New: And
 else a generic "Bug fixes and improvements" line. Delete old sections.
 -->
 
-## 2.57.1
+## 2.57.2
 ### zh-Hant
+- 模型面板右下角可設摘要長對話的大小。
 - 模型按鈕標出備援、可切回；用量重置時自動重送。
-- 「依狀態分組」：Bots 與 Threads 依需要你、未讀、正在工作分組並顯示數量。
-- 專案的 agent 設定即時連結，分組可篩選。
-- Bot 開的 thread 預設不顯示狀態，可在 Threads 篩選打開。
-- Thread 右上角：用量圓環、「再試一次」和「…」選單。
-- 接近用量上限的工作會寫原因，附「仍然開始」；可設「接近用量上限時放慢」。
-- 「推理強度」滑桿看得見，有觸感。Android 12 以下打開 artifact 不再閃退。
-- 更新時 bot 不斷線。通知點變小；新載入圖示；可跨電腦拖曳排序 bot。
-- 移除的連接器不再顯示已加入。連接器有自己的頁面，按「連線」才連。
-- 缺少執行環境會標「需要」；起不來不再卡住聊天。權限只剩 agent 的模式。
-- 選的技能顯示為標籤，訊息中打 / 也會列出。確認框按鈕並排。長訊息改短佔位，點一下看前段。
+- 「依狀態分組」附數量。專案 agent 設定即時連結，可收合、篩選。
+- Bot 開的 thread 預設不顯示狀態。右上角有用量圓環、「再試一次」和「…」。
+- 接近用量上限會寫原因，可「仍然開始」或「放慢」。推理強度有觸感。
+- Android 12 以下打開 artifact 不再閃退。更新時 bot 不斷線。通知點變小，可拖曳排序。
+- 移除的連接器不再顯示已加入。連接器有自己的頁面，按「連線」才連；缺環境會標示。
+- 權限只剩 agent 的模式。技能顯示為標籤，訊息中打 / 也列出。確認按鈕並排。
+- 長訊息改短佔位。長按自己的訊息可回溯聊天。
 ### en-US
-- Fallbacks: mark, switch back, resend. Group by status. Project settings live and grouped.
-- Bot threads hide status. Usage ring, Try again. Near a limit: why, and Slow down.
-- Effort haptics. Android 12 artifacts open; bots stay up. Smaller dots, loader, drag bots.
-- Removed extensions lose Added. Connectors: own page; missing runtime marked; chat goes on.
+- Summary size. Fallbacks: mark, switch back, resend. Group by status, with counts.
+- Project settings live; fold, filter. Bot threads hide status. Usage ring, Try again.
+- Near a limit: why, Start anyway, Slow down. Effort haptics. Android 12 artifacts open.
+- Bots stay up on update. Smaller dots, loader, drag to reorder. Removed items lose Added.
+- Connectors: own page, Connect. Missing runtime is marked; chat goes on.
 - Permissions: agent mode. Skills as tags; / mid-message. Dialog buttons in a row.
-- Long messages: short placeholder; tap to read.
+- Long messages: short placeholder. Rewind: long-press your message.
 
 ## 2.56.0
 ### zh-Hant
