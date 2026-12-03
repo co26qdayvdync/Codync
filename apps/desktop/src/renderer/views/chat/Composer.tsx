@@ -13,8 +13,9 @@ import type { OutgoingFile } from '../../store/outgoing-files'
 import { useTr } from '../../lib/use-language'
 import { useStore } from '../../store/context'
 import { pluginsFor } from '../marketplace/plugins'
-import { canSchedule } from './queued-messages'
 import { analytics } from '../../store/analytics'
+import { canSchedule } from './queued-messages'
+import { scheduleClick } from './schedule-sheet'
 import { ComposerField } from './ComposerField'
 import { ScheduleSheet } from './ScheduleSheet'
 import { replaceOffsets } from './chip-editor'
@@ -204,6 +205,8 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
     void waits.then(sent, () => {}).finally(() => setStarting(false))
   }
   const submitLater = useSubmitAfterRender(submit)
+  // Same one-render delay as Send, so the sheet mounts holding the last dictated words.
+  const openScheduleLater = useSubmitAfterRender(() => setScheduling(true))
   useVoiceShortcut(dictation, draft, submitLater, () => field.current?.focus())
 
   const trailing: Trailing = onInterrupt && !draft && !files.length ? 'interrupt' : working && !draft && !files.length ? 'stop' : onCall && !draft && !files.length ? 'call' : 'send'
@@ -288,7 +291,13 @@ function DestinationComposer({ botId, reply, about, thread, cancelReply, onCall,
                 disabled={!draft.trim() || files.length > 0}
                 aria-label={tr('Schedule send…')}
                 title={tr('Schedule send…')}
-                onClick={() => setScheduling(true)}
+                onClick={() => scheduleClick(
+                  dictation.busy,
+                  draft.trim().length > 0 && files.length === 0,
+                  (done) => dictation.finish(done),
+                  openScheduleLater,
+                  () => setScheduling(true),
+                )}
               >
                 <Icon name="clock" size={13} weight="medium" />
               </button>
