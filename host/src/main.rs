@@ -2,8 +2,6 @@
 // The `hello` payload (`api/host.rs`) nests one `json!` level per key; dev's own keys already sat at the
 // default limit of 128, so adding a capability flag there no longer compiles. Raise the limit rather than
 // restructure that payload in a feature PR.
-#![recursion_limit = "256"]
-
 // The `hello` answer is one `json!` object of every capability a client may look for: more fields than the macro's
 // default recursion allows.
 #![recursion_limit = "256"]

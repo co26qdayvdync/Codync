@@ -12,6 +12,7 @@ import { chatsDot } from '../lib/notification-dot'
 import { sameRosterGroup } from '../lib/roster-sections'
 import { reduceMotion } from '../lib/theme'
 import { useSlide } from '../lib/slide'
+import { useTr } from '../lib/use-language'
 import { sameRef, refKey } from '../lib/bot-ref'
 import type { RosterItem } from '../store/app-model'
 import type { BotStore } from '../store/bot-store'
@@ -61,6 +62,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
   openWorkflows: (computerId: string, workflowId?: string) => void
 }) {
   const app = useApp()
+  const tr = useTr()
+  const frozen = roster.freezeLead
   const selected = app.selection
   const [agentLogos] = usePref(prefs.agentLogos)
   const [hovered, setHovered] = useState<string | null>(null)
@@ -168,8 +171,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     const refused = !current.keys.includes(key)
     if (current.refused !== refused) drag.current = { ...current, refused }
     if (refused) return
-    // A row still sliding out of the way would be hit again where it was.
-    if (sameRef(item.ref, current.item.ref) || !sameRosterGroup(item.bot, current.item.bot, roster.statusOf) || row.getAnimations().length) return
+    // A row still sliding out of the way would be hit again where it was. Frozen, the lead keeps the top.
+    if (sameRef(item.ref, current.item.ref) || (frozen && (item.bot.lead || current.item.bot.lead)) || !sameRosterGroup(item.bot, current.item.bot, roster.statusOf) || row.getAnimations().length) return
     setBotDrag({ ...current, refused, keys: moveInOrder(current.keys, refKey(current.item.ref), key) })
   }
 
@@ -192,7 +195,6 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     for (const animation of row?.getAnimations() ?? []) animation.finish()
     settleInto(row)
   }
-
   // The copy settles into the held element's new slot (when it's in view), then the element shows
   // again. Measured where it ends up, so callers finish its slide first.
   const settleInto = (element: HTMLElement | null) => {
@@ -224,11 +226,13 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     const model = step ? step.model : item.bot.model
     const login = loginNameOf(item.store.hello?.backends ?? [], backend, step ? step.loginProfile : item.bot.loginProfile)
     const path = modelPath({ backend, model }, item.store.backendName(backend), login)
+    // The row's own text says Paused, but a button's label replaces it for a screen reader: say it here too.
+    const spoken = item.bot.paused && !isGroup(item.bot) ? `${name}, ${tr('Paused')}` : name
     return (
       <RosterRow
         key={key}
         hovered={hovered === key || held}
-        label={many ? `${name}, on ${item.store.hostName}` : name}
+        label={many ? `${spoken}, on ${item.store.hostName}` : spoken}
         title={hoverTip([heading, path])}
         selected={isSelected}
         dragKey={key}
@@ -237,7 +241,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         onClick={() => app.select(item.ref)}
         onContext={(x, y) => onContext(item.bot, item.store, x, y)}
         lifted={held && lift !== null}
-        drag={pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
+        drag={frozen && item.bot.lead ? undefined : pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
       >
         <RosterBotRow item={item} agent={agent} />
       </RosterRow>
@@ -250,7 +254,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     const notice = store.mismatch ? <StoreContext.Provider value={store}><UpdateNeededCard /></StoreContext.Provider> : null
     const pins = canOpenWorkflows(store) ? <WorkflowPins store={store} onOpen={(id) => openWorkflows(computer.id, id)} /> : null
     const rows = <SectionRoster computerId={computer.id} items={ordered(computer.id, items)} statusOf={roster.statusOf}
-      folded={roster.folded} order={roster.sectionOrders[computer.id] ?? []}
+      folded={roster.folded} order={roster.sectionOrders[computer.id] ?? []} freezeLead={roster.freezeLead}
       save={(names) => roster.orderSections(computer.id, names)} toggle={roster.toggleFold}
       onContext={(name, x, y) => onSectionContext(name, store, x, y)} row={(item) => row(item, computer.id, items)} />
     // Merged, each computer keeps its pins and notice here; its bots are in the one list below.

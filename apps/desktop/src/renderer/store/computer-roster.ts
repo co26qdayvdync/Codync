@@ -18,6 +18,7 @@ export function useComputerRoster(app: AppModel, shown: Set<string>) {
   const [byComputer] = usePref(prefs.botsByComputer)
   const [byStatus] = usePref(prefs.botsByStatus)
   const [mergedOrder, setMergedOrder] = usePref(prefs.mergedBotOrder)
+  const [freezeLead] = usePref(prefs.freezeLeadAtTop)
   const computers = orderedComputers(app.computers, order)
   const sections = computerSections(computers.filter((c) => shown.has(c.id)), app.roster)
     .map((section) => ({ ...section, store: app.store(section.computer.id) }))
@@ -64,15 +65,16 @@ export function useComputerRoster(app: AppModel, shown: Set<string>) {
     collapsed,
     folded,
     sectionOrders,
+    freezeLead,
     /** Saves the order of a block's sections: a computer's, or the merged list's (`MERGED`). */
     orderSections(scope: string, names: string[]) {
       setSectionOrders({ ...prefs.rosterSectionOrder.get(), [scope]: names })
     },
     items: blocks.flatMap((block) => block.items),
     /** Every bot in the order the roster puts them on screen, whether or not its section or computer is folded. */
-    ordered: blocks.flatMap((block) => rosterRows(block.items, sectionOrders[block.scope])),
+    ordered: blocks.flatMap((block) => rosterRows(block.items, sectionOrders[block.scope], freezeLead)),
     /** The rows on screen, top to bottom, for ↑/↓. */
-    navigable: blocks.flatMap((block) => grouped && collapsed.includes(block.scope) ? [] : shownRows(rosterLines(block.items, folded, sectionOrders[block.scope]))),
+    navigable: blocks.flatMap((block) => grouped && collapsed.includes(block.scope) ? [] : shownRows(rosterLines(block.items, folded, sectionOrders[block.scope], freezeLead))),
     toggle(id: string) {
       setCollapsed(toggled(collapsed, id))
     },
@@ -89,7 +91,7 @@ export function useComputerRoster(app: AppModel, shown: Set<string>) {
       const stores = merged ? sectionStores(from) : [store]
       const renamed = sectionRename(from, to).to
       const orders = prefs.rosterSectionOrder.get()
-      const displayed = rosterGroups(merged ?? store.roster.map((bot) => ({ bot })), [], orders[scope]).map((group) => group.name)
+      const displayed = rosterGroups(merged ?? store.roster.map((bot) => ({ bot })), [], orders[scope], freezeLead).map((group) => group.name)
       // The section keeps its place in the merged list's order and in each renamed computer's, whichever shows.
       const scopes = [...new Set([MERGED, ...stores.map((each) => each.computer.id)])]
       const renamedOrders = Object.fromEntries(scopes.map((key) => [key, renamedSectionOrder(key === scope ? displayed : orders[key] ?? [], from, renamed)]))
@@ -112,15 +114,15 @@ export function useComputerRoster(app: AppModel, shown: Set<string>) {
       app.computerOrder.move(id, target, computers.map((c) => c.id))
     },
     reorder,
-    /** One place up (-1) or down (+1) among its block's bots in the same band (pinned, the rest) and, for the rest, the same section (and status group). */
+    /** One place up (-1) or down (+1) among its block's bots in the same band (pinned, the rest) and, for the rest, the same section (and status group). Frozen, the lead moves for nothing. */
     moveBot(ref: BotRef, offset: number) {
       const block = blocks.find((b) => b.items.some((item) => sameRef(item.ref, ref)))
       const moved = block?.items.find((item) => sameRef(item.ref, ref))
-      const shown = moved && shownSection(moved.bot)
-      // A folded section shows no order to change.
-      if (!block || !moved || (shown && folded.includes(shown))) return
+      const shown = moved && shownSection(moved.bot, freezeLead)
+      // A folded section shows no order to change. A frozen lead keeps the top.
+      if (!block || !moved || (freezeLead && moved.bot.lead) || (shown && folded.includes(shown))) return
       const keys = block.items.map((item) => refKey(item.ref))
-      const group = block.items.filter((item) => sameRosterGroup(item.bot, moved.bot, statusOf))
+      const group = block.items.filter((item) => sameRosterGroup(item.bot, moved.bot, statusOf ?? freezeLead))
       const target = group[group.indexOf(moved) + offset]
       if (target) reorder(block.scope, moveInOrder(keys, refKey(ref), refKey(target.ref)), statusGroups(block.items))
     },

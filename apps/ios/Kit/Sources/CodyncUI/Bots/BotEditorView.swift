@@ -281,6 +281,13 @@ struct BotSettingsForm: View {
                               isOn: Binding(get: { draft.computer ?? false }, set: { draft.computer = $0 }))
                 }
                 // Only from a host that has it (its bots say).
+                // Only from a host that has it (its bots say). Its own command, not a field of this draft: a save of
+                // another setting would carry the value the form loaded over a pause set on another device.
+                if let bot, bot.paused != nil {
+                    SwitchRow("Paused", detail: "It answers nothing and spends nothing until you resume it: new messages are refused, and its queued routine runs are cancelled.",
+                              isOn: Binding(get: { bot.paused ?? false }, set: { model.setPaused(bot, $0) }))
+                }
+                // Only from a host that has it (its bots say).
                 if model.bots.values.contains(where: { $0.manageTeam != nil }) {
                     SwitchRow("Manage the team", detail: "Let this bot create bots, change any bot's setup including its model and fallbacks, and pause or resume it. The bots it creates can too.",
                               isOn: Binding(get: { draft.manageTeam ?? false }, set: { draft.manageTeam = $0 }))

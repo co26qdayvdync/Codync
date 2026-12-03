@@ -234,6 +234,7 @@ function ChatSplitView() {
   const [listHidden, setListHidden] = usePref(prefs.listHidden)
   const [botsByComputer, setBotsByComputer] = usePref(prefs.botsByComputer)
   const [botsByStatus, setBotsByStatus] = usePref(prefs.botsByStatus)
+  const [freezeLead, setFreezeLead] = usePref(prefs.freezeLeadAtTop)
   const [threadsGroup, setThreadsGroup] = usePref(prefs.threadsGroup)
   const [threadsByActivity, setThreadsByActivity] = usePref(prefs.threadsByActivity)
   const [sidebarWidth, setSidebarWidth] = usePref(prefs.sidebarWidth)
@@ -595,9 +596,19 @@ function ChatSplitView() {
         for (const store of ordering) void store.setAutoOrder(!byActivity)
       },
     }] : []),
+    // This device's own choice: the lead bot keeps the very top of the list, whatever the bumping above does.
+    ...(page === 'bots'
+      ? [{
+          title: 'Freeze the lead bot at the top', selected: freezeLead, keepsOpen: true,
+          action: () => {
+            analytics.track({ event: 'list_layout_changed', list: 'bots', option: 'freezeLead', on: !freezeLead })
+            setFreezeLead(!freezeLead)
+          },
+        }]
+      : []),
   ]
   // Grouping or sorting the list another way slides its rows to their new places.
-  useListFlip(sidebar, page, page === 'threads' ? `${threadsGroup}/${threadsByActivity}/${botStatus}` : `${botsByComputer}/${botsByStatus}/${byActivity}`)
+  useListFlip(sidebar, page, page === 'threads' ? `${threadsGroup}/${threadsByActivity}/${botStatus}` : `${botsByComputer}/${botsByStatus}/${freezeLead}/${byActivity}`)
   const settingsPages: Partial<Record<AppPage, SettingsPage>> = { computers: 'computers', network: 'network', usage: 'usage', settings: settingsPage }
   return (
     <OpenExtensions.Provider value={openExtensions}>
