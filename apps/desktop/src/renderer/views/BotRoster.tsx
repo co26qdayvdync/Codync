@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { runningAgent } from '@shared/fallbacks'
-import { hoverTip, loginNameOf, modelPath } from '@shared/model-path'
+import { rosterTip } from '@shared/model-path'
 import { isGroup, type Bot } from '@shared/models'
 import type { BotStatusGroup } from '@shared/work'
 import { moveInOrder } from '../lib/computer-roster'
@@ -22,6 +22,7 @@ import { StoreContext, useApp } from '../store/context'
 import { BotRow } from './BotRow'
 import { ComputerHeadingLabel, ComputerRosterSection } from './ComputerRosterSection'
 import { SectionRoster } from './SectionRoster'
+import { RosterSection } from './RosterSection'
 import { AppFloorCard, UpdateNeededCard } from './UpdateNeededCard'
 import { canOpenWorkflows } from './workflows/pins'
 import { WorkflowPins } from './workflows/WorkflowPins'
@@ -208,6 +209,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
   }
 
   const row = (item: RosterItem, scope: string, siblings: RosterItem[]) => {
+    // A hidden bot's row (the Hidden section's) shows dimmed and doesn't drag.
+    const hidden = item.bot.hidden
     const key = refKey(item.ref)
     const isSelected = sameRef(item.ref, selected)
     // The held row shows as hovered, or as an empty slot while its lifted copy follows the pointer.
@@ -215,17 +218,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
     const many = roster.sections.length > 1
     const agent = logoAgent(item, agentLogos)
     const name = agent ? `${item.bot.name}, ${item.store.backendName(agent)}` : item.bot.name
-    // The hover tip says what the row cannot when the sidebar is narrow: the name it truncates,
-    // and the agent and model a bot runs, which otherwise take a right-click and the editor.
     const heading = many ? `${item.bot.name} · ${item.store.hostName}` : item.bot.name
-    // While a fallback answers, the row's logo already follows `runningAgent`; the tip must too,
-    // or it names the agent and model that are resting rather than the ones doing the work. The
-    // login is the step's as well, so a bot answering on another profile names that profile.
-    const step = item.bot.agentStep
-    const backend = runningAgent(item.bot)
-    const model = step ? step.model : item.bot.model
-    const login = loginNameOf(item.store.hello?.backends ?? [], backend, step ? step.loginProfile : item.bot.loginProfile)
-    const path = modelPath({ backend, model }, item.store.backendName(backend), login)
+    const tip = rosterTip(item.bot, heading, item.store.hello?.backends ?? [], (id) => item.store.backendName(id))
     // The row's own text says Paused, but a button's label replaces it for a screen reader: say it here too.
     const spoken = item.bot.paused && !isGroup(item.bot) ? `${name}, ${tr('Paused')}` : name
     return (
@@ -233,7 +227,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         key={key}
         hovered={hovered === key || held}
         label={many ? `${spoken}, on ${item.store.hostName}` : spoken}
-        title={hoverTip([heading, path])}
+        title={tip}
         selected={isSelected}
         dragKey={key}
         flipKey={key}
@@ -241,11 +235,22 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         onClick={() => app.select(item.ref)}
         onContext={(x, y) => onContext(item.bot, item.store, x, y)}
         lifted={held && lift !== null}
-        drag={frozen && item.bot.lead ? undefined : pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
+        dimmed={hidden}
+        drag={hidden || (frozen && item.bot.lead) ? undefined : pointerDrag({ start: (from) => liftRow(item, scope, siblings, from), over: dragOver, drop, cancel: endDrag })}
       >
         <RosterBotRow item={item} agent={agent} />
       </RosterRow>
     )
+  }
+
+  // The bots hidden from the list, at the bottom of their block under a heading folded by default.
+  const hiddenRows = (scope: string) => {
+    const section = roster.hidden(scope)
+    if (!section.items.length) return null
+    return <RosterSection name={tr('Hidden')} count={section.items.length} dot={null} folded={!section.open}
+      toggle={() => roster.toggleHidden(scope)}>
+      {section.items.map((item) => row(item, scope, []))}
+    </RosterSection>
   }
 
   const sectionOrder = sectionDrag ? sectionDrag.ids.flatMap((id) => roster.sections.find((s) => s.computer.id === id) ?? []) : roster.sections
@@ -259,7 +264,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
       onContext={(name, x, y) => onSectionContext(name, store, x, y)} row={(item) => row(item, computer.id, items)} />
     // Merged, each computer keeps its pins and notice here; its bots are in the one list below.
     if (roster.merged) return <div key={computer.id}>{pins}{notice}</div>
-    if (!roster.grouped) return <div key={computer.id}>{pins}{notice}{rows}</div>
+    if (!roster.grouped) return <div key={computer.id}>{pins}{notice}{rows}{hiddenRows(computer.id)}</div>
     return (
       <ComputerRosterSection key={computer.id} store={store} dot={chatsDot(items.map((item) => item.bot))}
         openExtensions={store.shownConnection.kind === 'online' && !store.mismatch ? () => openExtensions(computer.id) : undefined}
@@ -274,7 +279,8 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
         {pins}
         {notice}
         {rows}
-        {!items.length && !store.mismatch ? <div className="computer-roster-empty">{store.shownConnection.kind === 'online' ? 'No bots yet' : store.connectionLabel}</div> : null}
+        {hiddenRows(computer.id)}
+        {!items.length && !roster.hidden(computer.id).items.length && !store.mismatch ? <div className="computer-roster-empty">{store.shownConnection.kind === 'online' ? 'No bots yet' : store.connectionLabel}</div> : null}
       </ComputerRosterSection>
     )
   })
@@ -292,6 +298,7 @@ export function BotRoster({ roster, onContext, onSectionContext, openExtensions,
       <AppFloorCard />
       {sections}
       {merged}
+      {all ? hiddenRows(MERGED) : null}
       {lift ? <RosterGhost key={lift.seq} lift={lift} ghost={ghost} logos={agentLogos} /> : null}
     </>
   )
@@ -320,10 +327,12 @@ function RosterBotRow({ item, agent }: { item: RosterItem; agent: string | null 
 }
 
 /** One roster button: drags to reorder, and slides when the others move. */
-function RosterRow({ hovered, lifted, label, title, selected, dragKey, flipKey, onHover, onClick, onContext, drag, children }: {
+function RosterRow({ hovered, lifted, dimmed = false, label, title, selected, dragKey, flipKey, onHover, onClick, onContext, drag, children }: {
   hovered: boolean
   /** Its copy is under the pointer: the row keeps its slot empty. */
   lifted: boolean
+  /** A hidden bot's row: shown faded. */
+  dimmed?: boolean
   label: string
   title: string
   selected: boolean
@@ -341,7 +350,7 @@ function RosterRow({ hovered, lifted, label, title, selected, dragKey, flipKey, 
   return (
     <button
       ref={ref}
-      className={`roster-row ${hovered ? 'hovered' : ''} ${selected ? 'selected' : ''} ${lifted ? 'lifted' : ''}`}
+      className={`roster-row ${hovered ? 'hovered' : ''} ${selected ? 'selected' : ''} ${lifted ? 'lifted' : ''} ${dimmed ? 'dimmed' : ''}`}
       aria-label={label}
       aria-current={selected || undefined}
       data-flip={flipKey}
