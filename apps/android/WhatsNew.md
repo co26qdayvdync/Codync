@@ -19,13 +19,13 @@ else a generic "Bug fixes and improvements" line. Delete old sections.
 - 權限只剩 agent 的模式。技能顯示為標籤，訊息中打 / 也列出。確認按鈕並排。
 - 長訊息改短佔位。長按自己的訊息可回溯聊天。
 ### en-US
-- Summary size. Fallbacks: mark, switch back, resend. Group by status, with counts.
-- Project settings live; fold, filter. Bot threads hide status. Usage ring, Try again.
-- Near a limit: why, Start anyway, Slow down. Effort haptics. Android 12 artifacts open.
-- Bots stay up on update. Smaller dots, loader, drag to reorder. Removed items lose Added.
-- Connectors: own page, Connect. Missing runtime is marked; chat goes on.
-- Permissions: agent mode. Skills as tags; / mid-message. Dialog buttons in a row.
-- Long messages: short placeholder. Rewind: long-press your message.
+- Summary size. Fallbacks: mark, switch back, resend. Group by status.
+- Project settings live. Bot threads hide status. Usage ring, Try again.
+- Near a limit: why, Start anyway, Slow down. Haptics. Android 12 fix.
+- Bots stay up on update. Smaller dots, drag bots. Removed items lose Added.
+- Connectors: own page. Missing runtime marked; chat continues.
+- Agent mode only. Skills as tags; / mid-message. Buttons in a row.
+- Short placeholder for long messages. Rewind: long-press yours.
 
 ## 2.56.0
 ### zh-Hant
