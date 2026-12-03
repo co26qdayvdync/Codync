@@ -219,10 +219,11 @@ internal val Entry.attachments: List<Attachment> get() = data["attachments"]?.js
     Column(Modifier.fillMaxWidth().padding(start = 56.dp), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (attachments.isNotEmpty()) AttachmentList(attachments, entry.botId, menu, state, store)
         val quote = entry.replyTo
-        // A stored stub shows its short label and opens on tap. A skill still leads with its chip when the row has the text.
-        val commands = if ('/' in entry.text) state.bots.firstOrNull { it.id == entry.botId }?.let { SlashCommands.all(it, state) }.orEmpty() else emptyList()
-        val chip = SlashCommands.chip(entry.text, commands)
-        val marks = SlashCommands.skillWords(entry.text, commands.filter { it.isSkill }.mapTo(HashSet()) { it.name },
+        // A message that starts with a skill leads with its chip, as the composer showed it; one later on is set off in the text.
+        // A stored stub shows its short label, so the chip is taken from that label and a tap still opens the stored row.
+        val commands = if ('/' in shown) state.bots.firstOrNull { it.id == entry.botId }?.let { SlashCommands.all(it, state) }.orEmpty() else emptyList()
+        val chip = SlashCommands.chip(shown, commands)
+        val marks = SlashCommands.skillWords(shown, commands.filter { it.isSkill }.mapTo(HashSet()) { it.name },
             later = entry.userWrote && SlashCommands.readsMidText(state.hello?.text("version")))
         if (shown.isNotEmpty() || quote != null) Box(Modifier.clip(RoundedRectangle(18.dp)).background(Palette.bubbleUser)
             .contextActions(reactions = menu.reactions, onClick = bubbleClick, preview = { SelectionContainer { UserText(shown, quote) } }) {
