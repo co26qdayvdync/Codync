@@ -483,7 +483,7 @@
   "Agent": "智能体",
   "Manage the team": "管理团队",
   "Manage team": "管理团队",
-  "Let this bot create bots and change any bot's setup, its own included. The bots it creates can too.": "让这个 Bot 创建 Bot，并修改任何 Bot 的设置，包括它自己。它创建的 Bot 也可以。",
+  "Let this bot create bots, change any bot's setup including its model and fallbacks, and pause or resume it. The bots it creates can too.": "让这个 Bot 创建 Bot，修改任何 Bot 的设置（包括模型和备用），并暂停或恢复它。它创建的 Bot 也可以。",
   "Let this bot see the screen and use the mouse and keyboard. You can watch and take over from your phone.": "让这个 Bot 看屏幕，并用鼠标和键盘。你可以在手机上观看和接管。",
   "Let this bot see the screen and use the mouse and keyboard.": "让这个 Bot 看屏幕，并用鼠标和键盘。",
   "Let this bot see the screen and use the mouse and keyboard. On that computer, open Codync → Settings → Computer access to set up permissions first.": "让这个 Bot 看屏幕，并用鼠标和键盘。先在那台电脑上打开 Codync → 设置 → 电脑访问，完成权限设置。",
@@ -2496,23 +2496,44 @@
   "{count} s": "{count} 秒",
   "{count} min": "{count} 分钟",
   "Bot Manager": "Bot 管理器",
+
   "Pause checked": "暂停所选 Bot",
+
   "Resume checked": "恢复所选 Bot",
+
   "Resumed": "已恢复",
+
   "Paused": "已暂停",
+
   "Not applied on this computer": "未在这台电脑上应用",
+
   "Unselect all": "取消全选",
+
   "No bots selected": "未选择任何机器人",
+
   "Apply": "应用",
+
   "Applied": "已应用",
+
   "Not available on {computer}": "无法在 {computer} 上使用",
+
   "Those settings aren't available on {computer}": "这些设置在 {computer} 上不可用",
+
   "Couldn't check {computer}'s models": "无法检查 {computer} 的模型",
+
   "Selected: {n}": "已选中：{n} 个",
+
   "Hidden by the filter: {n} (no action touches them)": "被筛选隐藏的机器人：{n} 个（任何操作都不会更改它们）",
+
   "Resize width": "调整宽度",
+
   "Resize height": "调整高度",
-  "Context handoff pending": "上下文交接待进行",
+
+  "Pause bot": "暂停 Bot",
+
+  "Resume bot": "恢复 Bot",
+
+  "It answers nothing and spends nothing until you resume it: new messages are refused, and its queued routine runs are cancelled.": "在你恢复之前，它不回答任何消息，也不消耗任何用量：新消息会被拒绝，排队中的例行任务运行会被取消。",  "Context handoff pending": "上下文交接待进行",
   "Context handed off": "上下文已交接",
   "Same session": "同一会话",
   "Switched": "已切换",
