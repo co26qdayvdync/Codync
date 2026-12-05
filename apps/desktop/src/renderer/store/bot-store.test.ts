@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import type { Entry } from '@shared/models'
-import type { HostEvent, HostTransport } from '../client/host-client.ts'
+import type { HostClient as HostClientType, HostEvent, HostTransport } from '../client/host-client.ts'
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier.startsWith('@shared/')) return nextResolve(new URL(`../../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
@@ -59,7 +59,7 @@ function pausingStore() {
   store.client = { call: (method: string, body?: unknown) => {
     if (method === 'updateBot') { started = true; sent = body; return update.promise }
     return Promise.resolve({})
-  } } as HostClient
+  } } as HostClientType
   return { store, update, started: () => started, sent: () => sent }
 }
 
