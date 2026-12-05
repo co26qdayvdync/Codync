@@ -768,7 +768,7 @@ fn lead_notice(
     shown: &str,
 ) -> Result<()> {
     let id = uuid::Uuid::new_v4().to_string();
-    let mut lifetime = MessageLifetime::new(hub, &id, shown, Back::Lift, &lead.name, 0);
+    let mut lifetime = MessageLifetime::new(hub, &id, shown, Back::Lift, &lead.name, 0, 0);
     let exchange = Exchange {
         request: &id,
         source: &source.id,
