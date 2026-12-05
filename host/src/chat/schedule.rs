@@ -3,10 +3,10 @@
 //! user Entry with `data.status = "scheduled"` in the same transcript; the sweep only decides *when* it
 //! becomes the ordinary queued send it already looks like (see `chat/messages::fire_scheduled`).
 //!
-//! Pause interplay: this crate has no paused field yet (it lands with PR #572). When it does, the sweep's
-//! due-filter gains `!cfg.paused` so a fire while the target is paused is HELD (stays scheduled, zero
-//! spend) until resumed; until then #572's pause gate refuses such a delivery — either way a paused bot is
-//! never woken and never spends.
+//! Pause interplay: a due message for a paused bot stays scheduled. The sweep skips `cfg.paused`, so a
+//! fire while the target is paused is held (stays scheduled, zero spend) until the bot is resumed. The
+//! next sweep after resume delivers it. A paused bot is never woken for a message that is still waiting
+//! on its time.
 
 use crate::hub::Hub;
 use std::sync::Arc;
@@ -64,7 +64,8 @@ pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
 pub fn sweep(hub: &Arc<Hub>) -> anyhow::Result<()> {
     let now = crate::store::now_ms();
     for row in hub.store.bots()? {
-        if row.deleted || row.config.is_group() {
+        // A paused bot keeps the message scheduled. Firing it would spend a turn and wake the actor.
+        if row.deleted || row.config.is_group() || row.config.paused {
             continue;
         }
         for entry in hub.store.scheduled_due(&row.config.id, now)? {
