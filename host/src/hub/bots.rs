@@ -759,4 +759,5 @@ mod tests {
         assert_eq!(routines(&hub, &id), vec![]);
         assert_eq!(steps_of(&dir, &id), 0);
         let _ = std::fs::remove_dir_all(dir);
- 
+    }
+}
