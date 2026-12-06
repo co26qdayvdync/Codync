@@ -149,8 +149,16 @@ never queues behind a turn or enters the bot's own session — and an edit that 
 out of a `/side` question moves it to where its text now belongs. The fire-time turn is allocated at
 fire (`max_turn + 1`), so chat order matches
 delivery order; a restart keeps scheduled entries while expiring queued ones (`expire_pending` only
-fails `queued`), and a host that was down delivers on its next start. Pause: a paused bot is never
-woken (the pause gate lands with its own change; the sweep will hold due messages while paused).
+fails `queued`), and a host that was down delivers on its next start. Pause: a due message for a paused
+bot is held, not delivered — the sweep leaves the row `scheduled` with its time, nothing is spent, and
+the first sweep after the resume delivers it once. A pause that starts between the sweep's check and the
+actor reading the message is caught by the actor's own admission, one that outlives a turn's setup by
+`start_paused`, and one that lands anywhere around a scheduled `/side` or `/plan` — before `hand_on`, inside
+its handler, or after the handler started the answer's job — is caught there, because no turn carries an
+aside. Each holds the fired row through `chat::schedule::hold_if_fired` instead of `cancelled`, so a
+delivery the user deferred is never lost, and a held aside waits silently rather than telling the user to
+ask again. Recovery holds the same way: a fired row found at start for a paused bot goes back on its clock
+instead of into an actor that would cancel it.
 
 The pending tray above the composer shows both kinds as one uniform thing: the live queue (while
 the bot works) then the scheduled by fire time, each row with the clock as its single time control —

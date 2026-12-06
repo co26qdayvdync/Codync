@@ -885,7 +885,16 @@ impl Actor {
 
     /// A user message that reached an already-paused bot. It was not waiting in the queue, so it does not run
     /// on resume. The chat keeps it, marked cancelled, with the same notice as before.
+    ///
+    /// A scheduled message is the exception: the sweep fired it at its time and then a pause (or a pause already
+    /// in flight) closed admission before its actor read it. The user asked for that delivery, so it goes back on
+    /// its clock and the first sweep after the resume delivers it once, instead of being cancelled as if it had
+    /// been typed into a paused chat (`chat::schedule::hold_if_fired`).
     fn cancel_paused_message(&mut self, entry_id: &str) {
+        if crate::chat::schedule::hold_if_fired(&self.hub, entry_id) {
+            // Held for the resume: no notice, as a message already waiting in the queue gets none.
+            return;
+        }
         if let Some(mut entry) = self.hub.store.entry(entry_id) {
             entry.data["status"] = "cancelled".into();
             self.hub.set_entry(entry_id, &entry.data);

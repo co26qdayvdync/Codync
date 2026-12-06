@@ -630,6 +630,23 @@ fn user_status(history: &Value, text: &str) -> Option<String> {
     })
 }
 
+fn crate_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+async fn scheduled_entry(host: &Host, bot: &str, text: &str) -> String {
+    host.call("history", json!({"botId": bot})).await["entries"]
+        .as_array()
+        .and_then(|entries| {
+            entries.iter().find(|e| e["kind"] == "user" && e["data"]["text"] == text).and_then(|e| e["id"].as_str())
+        })
+        .expect("the scheduled message is in the chat")
+        .to_owned()
+}
+
 /// A user message queued behind a running turn is delivered after resume.
 /// A message sent while the bot is paused stays cancelled.
 #[tokio::test]
@@ -857,6 +874,66 @@ async fn a_group_cannot_be_created_paused() {
     assert!(
         !snapshot["bots"].as_array().is_some_and(|bots| bots.iter().any(|b| b["kind"] == "group")),
         "a refused group was saved: {snapshot}"
+
+/// A pause that lands after a scheduled message fired, while its turn is being set up, is a second cancel path:
+/// `start_turn` has already stamped the row `sent`, and `start_paused` walks the turn's entries. The delivery is
+/// held for the resume, not cancelled, and it goes out exactly once.
+#[tokio::test]
+async fn a_pause_during_turn_setup_holds_the_fired_message() {
+    let gates = Gates::new();
+    let host = gates.host().await;
+    let bot = host.fixture_bot("Mika", "work_agent.py", "").await;
+
+    host.call(
+        "scheduleSend",
+        json!({
+            "botId": bot,
+            "text": "SCHEDULED_HOLD_IN_SETUP",
+            "notBefore": crate_now_ms() + 120_000,
+            "clientNonce": "setup-hold",
+        }),
+    )
+    .await;
+    let entry = scheduled_entry(&host, &bot, "SCHEDULED_HOLD_IN_SETUP").await;
+
+    // Firing now starts the turn; the gate holds it after `start_turn` stamped the row `sent`.
+    gates.arm("before_prompt_admission");
+    host.call("sendScheduledNow", json!({"botId": bot, "entryId": entry})).await;
+    gates.entered("before_prompt_admission").await;
+    let held_status = user_status(&host.call("history", json!({"botId": bot})).await, "SCHEDULED_HOLD_IN_SETUP");
+    assert_eq!(held_status.as_deref(), Some("sent"), "the row is stamped before admission");
+
+    // A pause inside that window closes admission, so the turn never reaches the prompt.
+    host.call("updateBot", json!({"id": bot, "paused": true})).await;
+    gates.release("before_prompt_admission");
+
+    wait_for("the fired message to be held for the resume", async || {
+        user_status(&host.call("history", json!({"botId": bot})).await, "SCHEDULED_HOLD_IN_SETUP").as_deref()
+            == Some("scheduled")
+    })
+    .await;
+    assert!(
+        !prompt_blob(&host).contains("SCHEDULED_HOLD_IN_SETUP"),
+        "the held message was spent: {}",
+        around(&prompt_blob(&host), "SCHEDULED_HOLD_IN_SETUP")
+    );
+
+    host.call("updateBot", json!({"id": bot, "paused": false})).await;
+    wait_for("the held message to reach the agent on resume", async || {
+        prompt_blob(&host).contains("SCHEDULED_HOLD_IN_SETUP")
+    })
+    .await;
+    let prompts = prompt_blob(&host);
+    assert_eq!(
+        prompts.matches("SCHEDULED_HOLD_IN_SETUP").count(),
+        1,
+        "delivered more than once: {}",
+        around(&prompts, "SCHEDULED_HOLD_IN_SETUP")
+    );
+    assert_ne!(
+        user_status(&host.call("history", json!({"botId": bot})).await, "SCHEDULED_HOLD_IN_SETUP").as_deref(),
+        Some("cancelled"),
+        "the pause cancelled a delivery the user had already scheduled"
     );
 }
 

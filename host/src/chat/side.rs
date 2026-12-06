@@ -31,18 +31,25 @@ pub fn parse(text: &str) -> Option<&str> {
 }
 
 /// Answers the saved side question `e` in `cfg`'s chat, or says why there is nothing to answer.
-pub fn handle(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
+pub fn handle(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
     let question = e.data["text"].as_str().and_then(parse).unwrap_or_default();
     if cfg.is_group() {
         // A group is several bots in one room with no bot of its own to ask.
         let text = "Side questions work in a bot's own chat, not in a group. Ask the bot you mean directly.";
         notice(hub, cfg, text, NoticeStyle::Info);
+        true
     } else if question.is_empty() {
         notice(hub, cfg, "Write a question after `/side`.", NoticeStyle::Info);
+        true
     } else {
         // A reply's quote may be older than the snapshot: the side agent needs it to know what "this" is.
-        start(hub, cfg, question, e.data["replyTo"]["text"].as_str());
+        start(hub, cfg, question, e.data["replyTo"]["text"].as_str(), fired_id(e))
     }
+}
+
+/// The row `e` is, when it is a fired scheduled delivery the caller can put back on its clock.
+fn fired_id(e: &Entry) -> Option<&str> {
+    (e.data["scheduledFired"] == true).then_some(e.id.as_str())
 }
 
 /// The chat's last [`SNAPSHOT_LINES`] messages, oldest first: what the side agent and a plan thread opened from the
@@ -88,25 +95,29 @@ async fn ask(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str
     crate::chat::oneshot::one_shot_with(hub, cfg, SYSTEM, &prompt(&snapshot, question, quote), tools).await
 }
 
-/// What the user is told when they ask a paused bot a side question: nothing was spent, and nothing is retried when
-/// the bot is resumed (a side question belongs to the moment it is asked).
-const PAUSED: &str = "The side question was not answered: the bot is paused. Ask again after you resume it.";
-
+/// What the user is told when they ask a paused bot a side question or plan command: nothing was spent, and nothing
+/// is retried when the bot is resumed (a side question belongs to the moment it is asked).
+pub(crate) const PAUSED: &str = "That was not sent: the bot is paused. Ask again after you resume it.";
 /// What the user is told when the bot's harness can't open a session without tools.
 const NEEDS_CLAUDE: &str =
     "Side questions need a bot on Claude Code: it is the only agent Codync can open without tools.";
 
 /// Answers `question` (a reply to `quote`) in the background, as a notice in `cfg`'s chat: the bot's own turn never sees it.
-fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
+/// `entry_id` is the row it came from, when it is a fired scheduled delivery: a pause that lands before the answer
+/// starts puts that row back on its clock instead of losing it.
+fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>, entry_id: Option<&str>) -> bool {
     let hub = hub.clone();
     let cfg = cfg.clone();
     let question = question.to_owned();
     let quote = quote.map(str::to_owned);
+    let entry_id = entry_id.map(str::to_owned);
     // Paused, or a pause transaction that has already closed admission: the question would spend, so it is not
-    // started at all, and the user hears why.
+    // started at all, and the user hears why — unless it is a deferred one that will go out on its own.
     if hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner()) {
-        notice(hub.as_ref(), &cfg, PAUSED, NoticeStyle::Info);
-        return;
+        if entry_id.is_none() {
+            notice(hub.as_ref(), &cfg, PAUSED, NoticeStyle::Info);
+        }
+        return false;
     }
     crate::analytics::side_asked(&hub, &cfg.backend);
     tokio::spawn(async move {
@@ -123,9 +134,15 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
             Err(error) if error.downcast_ref::<crate::chat::oneshot::ToolsCannotBeOff>().is_some() => {
                 (NEEDS_CLAUDE.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Unsupported)
             }
-            // A pause that landed while the agent or its session was set up: it spent nothing, and the notice says so
-            // instead of reporting the bot's agent as failed.
+            // A pause that landed while the agent or its session was set up: it spent nothing. A scheduled question
+            // goes back on its clock and waits for the resume instead of being lost with a notice; one typed now
+            // says why it is not answered, since nothing will retry it.
             Err(error) if error.downcast_ref::<crate::chat::oneshot::Paused>().is_some() => {
+                if let Some(id) = &entry_id
+                    && crate::chat::schedule::hold_if_fired(&hub, id)
+                {
+                    return;
+                }
                 (PAUSED.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Paused)
             }
             Err(error) => {
@@ -143,6 +160,11 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
         let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = if withheld { crate::analytics::SideOutcome::Paused } else { outcome };
         crate::analytics::side_answered(&hub, &cfg.backend, outcome, ms);
+        // The question is settled — answered or refused for good — so it is no longer the outbox's. A held one
+        // returned above, with its mark still set for the resume.
+        if let Some(id) = &entry_id {
+            crate::chat::schedule::delivered(&hub, id);
+        }
         // The bot (or its chat) may be gone by the time the answer lands.
         if hub.store.bot(&cfg.id).ok().flatten().is_none_or(|r| r.deleted) {
             return;
@@ -153,6 +175,7 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>) {
         }
         notice(&hub, &cfg, &text, style);
     });
+    true
 }
 
 /// A side notice, in the turn the chat is on (`Store::live_turn`): the running turn's steps stay in view.

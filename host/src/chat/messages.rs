@@ -67,19 +67,29 @@ pub fn hand_on(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> Result<()> {
     if e.data["removed"] == true {
         return Ok(());
     }
+    // An aside is answered here, not by a turn, so no actor admission stands between it and its spend. A pause
+    // that has already closed admission is held for the resume here; one that lands between this check and the
+    // answer is caught by the handler's own refusal, which then holds it too (`chat::schedule`). A message for the
+    // bot's own queue needs no check: the actor refuses it and holds it the same way.
     // `/side <question>`: answered off to the side, never as a turn the bot's queue has to run.
     if e.data["side"] == true {
-        crate::chat::side::handle(hub, cfg, e);
+        // `false`: the pause refused it, so it is still the outbox's to hand on after the resume, not `sent`.
+        if !crate::chat::side::handle(hub, cfg, e) && crate::chat::schedule::hold_if_fired(hub, &e.id) {
+            return Ok(());
+        }
         // A fired aside is handed on here and nowhere else, and no turn of the bot's will ever move its row: it
         // is `sent` the moment its answer starts, so a later start does not hand the same question on again
-        // (`scheduled_dispatched`, whose recovery runs through this same call).
+        // (`scheduled_dispatched`, whose recovery runs through this same call). The outbox mark stays until the
+        // answer settles (`chat::schedule::delivered`), so a pause during setup can still hold it.
         if e.data["status"] == "queued" {
             mark_sent(hub, e);
         }
         return Ok(());
     }
     if e.data["plan"] == true {
-        crate::chat::work::plan::handle_command(hub, cfg, e);
+        if !crate::chat::work::plan::handle_command(hub, cfg, e) && crate::chat::schedule::hold_if_fired(hub, &e.id) {
+            return Ok(());
+        }
         // A fired plan command is queued by the sweep and marked sent here: no turn of the bot's moves its row.
         if e.data["status"] == "queued" {
             mark_sent(hub, e);

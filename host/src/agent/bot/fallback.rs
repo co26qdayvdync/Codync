@@ -753,13 +753,20 @@ impl Actor {
             self.report_turn(true, None, "paused");
         }
         self.complete_group(Err(anyhow::anyhow!("this bot is paused")));
-        let mut told = !self.turn_entries.is_empty();
+        // Heard about a pause only when something of the user's was actually cancelled: a held scheduled
+        // message waits silently for the resume, as one already in the queue does.
+        let mut told = false;
         for id in std::mem::take(&mut self.turn_entries) {
+            // A scheduled message whose fire lost the race to this pause goes back on its clock for the resume
+            // (`chat::schedule::hold_if_fired`), like a fired delivery the actor refuses at `Cmd::Send`.
+            if crate::chat::schedule::hold_if_fired(&self.hub, &id) {
+                continue;
+            }
             if let Some(mut entry) = self.hub.store.entry(&id) {
                 entry.data["status"] = "cancelled".into();
                 self.hub.set_entry(&id, &entry.data);
-                told = true;
             }
+            told = true;
         }
         let goes_on = self.end_task(|| crate::chat::work::Outcome::Stopped);
         self.relay.carried = None;

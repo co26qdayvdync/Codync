@@ -3,12 +3,22 @@
 //! user Entry with `data.status = "scheduled"` in the same transcript; the sweep only decides *when* it
 //! becomes the ordinary queued send it already looks like (see `chat/messages::fire_scheduled`).
 //!
-//! Pause interplay: this crate has no paused field yet (it lands with PR #572). When it does, the sweep's
-//! due-filter gains `!cfg.paused` so a fire while the target is paused is HELD (stays scheduled, zero
-//! spend) until resumed; until then #572's pause gate refuses such a delivery — either way a paused bot is
-//! never woken and never spends.
+//! Pause interplay: a due message for a paused bot is HELD, not delivered — it keeps its `scheduled` row, its
+//! time and its place, nothing is spent, and the first sweep after the resume delivers it once. "Paused" is the
+//! saved flag and the admission bit a pause transaction closes before it saves the flag (`Pause::block`).
+//!
+//! The sweep takes no lock. A pause that lands between its check and the delivery is caught downstream: the
+//! actor's own admission refuses a `Cmd::Send` (`agent::bot::queue::cancel_paused_message`), a pause inside a
+//! turn's setup reaches `start_paused`, and an aside (`/side`, `/plan`) — which no turn carries — is checked in
+//! `chat::messages::hand_on` before it spends. Each of those holds the fired row through
+//! `hold_if_fired`, so the check here is the ordinary case and those are the race. A user's Pause therefore never
+//! waits on a sweep that is reading skill files or building a prompt.
+//!
+//! Recovery holds the same way: a fired row found at start for a paused bot goes back on its clock rather than
+//! into an actor that would cancel it.
 
 use crate::hub::Hub;
+use crate::store::BotConfig;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,10 +49,27 @@ pub fn start(hub: &Arc<Hub>) {
 
 /// Hands on scheduled messages whose durable flip landed before the last host stopped. Called once at
 /// start, while every actor's live queue is empty; the per-entry ID keeps a retry idempotent.
+///
+/// A bot paused across the restart is the exception: its actor would cancel the row as a message that arrived
+/// during a pause (`queue::cancel_paused_message`), losing a delivery the user only deferred. The row goes back
+/// on its clock here — `scheduled` with the time it fired at, so the first sweep after the resume delivers it
+/// once — and the outbox no longer holds it.
 pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
     for entry in hub.store.scheduled_dispatched()? {
         let Some(row) = hub.store.bot(&entry.bot_id)? else { continue };
         if row.deleted || row.config.is_group() || !hub.has_actor(&entry.bot_id) {
+            continue;
+        }
+        if paused(hub, &row.config) {
+            if let Err(error) = hold_again(hub, &entry) {
+                tracing::warn!(
+                    bot = %entry.bot_id,
+                    entry = %entry.id,
+                    error = format!("{error:#}"),
+                    "couldn't hold a recovered scheduled message for the resume; it stays held for the next start"
+                );
+                count_deliver_failure(hub, "recover");
+            }
             continue;
         }
         if let Err(error) = crate::chat::messages::hand_on(hub, &row.config, &entry) {
@@ -61,10 +88,18 @@ pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
 /// Fires every scheduled message whose time has come, oldest first. A bot that has an actor gets its
 /// messages handed on (`hand_on`); a bot whose actor is gone (a stopped or removed bot) keeps its
 /// scheduled messages for the next start, like any send into a dead chat would.
+///
+/// A paused bot keeps them too: the row stays `scheduled` with its time, so the message is held for the
+/// resume instead of being delivered into a bot that answers nothing and would cancel it.
+///
+/// Nothing is held across the fire. A pause that starts between this check and the actor reading the message is
+/// caught by the actor's own admission (`cancel_paused_message`), and one that outlives a turn's setup by
+/// `start_paused`; both hold the fired row through [`hold_if_fired`]. So this check is the ordinary case and those
+/// two are the race, and neither needs a lock that a user's Pause would wait on.
 pub fn sweep(hub: &Arc<Hub>) -> anyhow::Result<()> {
     let now = crate::store::now_ms();
     for row in hub.store.bots()? {
-        if row.deleted || row.config.is_group() {
+        if row.deleted || row.config.is_group() || paused(hub, &row.config) {
             continue;
         }
         for entry in hub.store.scheduled_due(&row.config.id, now)? {
@@ -83,6 +118,82 @@ pub fn sweep(hub: &Arc<Hub>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `cfg`'s bot is paused: the saved flag, or a pause whose transaction has closed admission but not
+/// saved it yet (`Pause::block` runs before the save). A thread stands for its bot.
+fn paused(hub: &Hub, cfg: &BotConfig) -> bool {
+    hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner())
+}
+
+/// Puts a fired row back on its clock: `scheduled` again with a fire time that has already come, so the first
+/// sweep after the resume delivers it once, and no longer the outbox's.
+///
+/// The guard is the delivery the fire made, not a revision: `scheduledFired` plus the status that delivery can be
+/// in — `queued` as the sweep left it, or `sent` once `start_turn` stamped its turn, which happens before the
+/// admission a pause refuses. A revision is deliberately not checked: a reaction from another device bumps it
+/// without touching the status, and refusing the hold then would leave the row neither delivered nor cancelled.
+fn hold_again(hub: &Arc<Hub>, entry: &crate::store::Entry) -> anyhow::Result<()> {
+    hub.edit_entry(&entry.id, |cur| {
+        let started = matches!(cur.data["status"].as_str(), Some("queued" | "sent"));
+        if !started || cur.data["scheduledFired"] != true {
+            return Ok(false);
+        }
+        cur.data["status"] = "scheduled".into();
+        cur.data["notBefore"] = crate::store::now_ms().into();
+        if let Some(o) = cur.data.as_object_mut() {
+            o.remove("scheduledFired");
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+/// Drops the outbox mark from a row that has now been delivered. A fired aside is never a turn's entry, so no
+/// `start_turn` clears it for one: without this a finished question stays marked as waiting for the life of the
+/// chat, and a later guard reading the mark would put an answered question back on its clock.
+pub(crate) fn delivered(hub: &Arc<Hub>, entry_id: &str) {
+    if hub.store.entry(entry_id).is_none_or(|e| e.data["scheduledFired"] != true) {
+        return;
+    }
+    if let Err(error) = hub.edit_entry(entry_id, |cur| {
+        let Some(o) = cur.data.as_object_mut() else { return Ok(false) };
+        Ok(o.remove("scheduledFired").is_some())
+    }) {
+        tracing::warn!(
+            entry = entry_id,
+            error = format!("{error:#}"),
+            "couldn't clear the outbox mark from a delivered message"
+        );
+    }
+}
+
+/// Whether this row is a fired scheduled delivery a pause caught, so the caller must not cancel it. True for the
+/// row the fire left (`scheduledFired`, `queued` or `sent`) and for one already back on its clock after an earlier
+/// hold — the mark is gone by then, and a second guard call (the actor's refusal, then the turn's setup) must not
+/// cancel what the first one held. A row the user scheduled again is `scheduled` too, and cancelling that is equally
+/// wrong: it is waiting on the sweep, not on the actor that is refusing it.
+pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
+    let Some(entry) = hub.store.entry(entry_id) else { return false };
+    if entry.data["status"] == "scheduled" {
+        return true;
+    }
+    if entry.data["scheduledFired"] != true {
+        return false;
+    }
+    match hold_again(hub, &entry) {
+        Ok(()) => true,
+        Err(error) => {
+            // The row keeps its `scheduledFired` mark: `dispatch_pending` holds a queued one at the next start.
+            // Cancelling it on top of a failed write would lose the delivery outright.
+            tracing::warn!(
+                entry = entry_id,
+                error = format!("{error:#}"),
+                "couldn't hold a fired scheduled message for the resume"
+            );
+            true
+        }
+    }
 }
 
 /// A due message that did not go out (`message_schedule_failed`). `error` is a reason code.
@@ -966,6 +1077,337 @@ mod tests {
         let prompts = f.prompts();
         let _ = std::fs::remove_dir_all(&f.dir);
         assert!(prompts.is_empty(), "the bot's own session never sees the command: {prompts:?}");
+    }
+
+    /// A due message for a paused bot is held, not delivered: it keeps its `scheduled` row and its time, nothing
+    /// reaches the agent, and the first sweep after the resume delivers it exactly once. This is the defect: the
+    /// sweep used to flip it to `queued` regardless, and the paused actor cancelled the row as a message that
+    /// arrived during a pause, so the user's scheduled delivery was lost.
+    #[tokio::test]
+    async fn a_due_message_stays_scheduled_while_the_bot_is_paused() {
+        let f = Fixture::new();
+        let e = f.schedule("held for the resume", 1);
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        assert!(f.hub.paused("b"), "the pause is saved");
+        // Many sweeps past the due time: the row stays scheduled and nothing is spent.
+        for _ in 0..40 {
+            sweep(&f.hub).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "a paused bot's due message is held, not fired");
+        assert!(held.data["notBefore"].is_i64(), "its fire time is kept, so it goes out on resume");
+        assert!(held.data["scheduledFired"].is_null(), "it never became the outbox's");
+        assert!(f.prompts().is_empty(), "nothing was spent while paused: {:?}", f.prompts());
+
+        // Resumed, the same message goes out once — no notice, no second copy.
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.prompts().len() == 1 && f.status_of(&e.id) == "sent").await;
+        for _ in 0..40 {
+            sweep(&f.hub).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(f.prompts().len(), 1, "exactly one delivery after the resume: {:?}", f.prompts());
+        assert!(f.prompts()[0].contains("held for the resume"), "{:?}", f.prompts());
+        assert!(f.hub.store.scheduled_dispatched().unwrap().is_empty(), "it is not the outbox's any more");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A scheduled `/side` is answered off to the side, not by a turn, so no actor admission stands between it and
+    /// its spend. The sweep's own pause check covers the ordinary case; this is the race — the sweep has decided to
+    /// fire and the pause lands before `hand_on` — which only `hand_on` itself can hold.
+    #[tokio::test]
+    async fn a_scheduled_side_question_is_held_while_the_bot_is_paused() {
+        let f = Fixture::new();
+        let e = f.schedule("/side what is the status", 1);
+        // The fire is already in flight: `fire_scheduled` flips the row to `queued` before it hands on.
+        let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap())
+            .unwrap()
+            .expect("the fire lands");
+        assert_eq!(fired.data["status"], "queued");
+        // The pause lands in that window, then the hand-on runs with the bot already paused.
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        let row = f.hub.store.bot("b").unwrap().expect("the bot row reads");
+        crate::chat::messages::hand_on(&f.hub, &row.config, &fired).expect("the hand-on runs");
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "the aside is held, not answered: {:?}", held.data);
+        assert!(held.data["notBefore"].is_i64(), "it keeps its fire time for the resume");
+        assert!(held.data["scheduledFired"].is_null(), "it never became the outbox's");
+        let history = f.hub.store.recent_talk("b", 40).unwrap();
+        assert!(
+            !history.iter().any(|row| row.data["text"].as_str().is_some_and(|t| t.contains("the bot is paused"))),
+            "the paused aside was answered with a notice instead of waiting: {history:?}"
+        );
+
+        // Answered once, on the resume.
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.status_of(&e.id) == "sent").await;
+        assert_eq!(f.status_of(&e.id), "sent", "the resume answered it");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The sweep can flip a row and lose the race to a pause that then begins before its actor reads the message.
+    /// The message reaches the already-paused actor as a fired delivery, and is held for the resume instead of
+    /// being cancelled: it delivers once after the resume, and the two windows' race spends nothing.
+    #[tokio::test]
+    async fn a_fired_message_that_reaches_a_paused_actor_is_held_for_the_resume() {
+        let f = Fixture::new();
+        let e = f.schedule("fired into a pause", 1);
+        // The flip the sweep does, then the pause lands before the actor takes the message.
+        let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap()).unwrap();
+        let turned = fired.expect("the fire lands");
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        // What `hand_on` sends, read by an actor whose admission is already closed.
+        f.hub
+            .send_cmd(
+                "b",
+                crate::agent::bot::Cmd::Send {
+                    lane: Lane::main("b"),
+                    entry_id: turned.id.clone(),
+                    text: "fired into a pause".into(),
+                    arrived_epoch: f.hub.pause.epoch("b"),
+                    arrived_blocked: true,
+                },
+            )
+            .unwrap();
+        for _ in 0..40 {
+            sweep(&f.hub).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "the fired delivery went back on its clock, not to cancelled");
+        assert!(held.data["notBefore"].is_i64());
+        assert!(f.prompts().is_empty(), "the paused bot spent nothing: {:?}", f.prompts());
+        assert!(
+            !f.hub
+                .store
+                .history("b", i64::MAX, 50)
+                .unwrap()
+                .iter()
+                .any(|e| { e.kind == "notice" && e.data["text"].as_str().is_some_and(|t| t.contains("paused")) }),
+            "a held message says nothing in the chat, as a queued one does"
+        );
+
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.prompts().len() == 1 && f.status_of(&e.id) == "sent").await;
+        for _ in 0..40 {
+            sweep(&f.hub).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(f.prompts().len(), 1, "one delivery after the resume: {:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A host that stops with a fired row and starts again with its bot paused: recovery holds the row for the
+    /// resume instead of handing it to an actor that would cancel it, and the resume delivers it once. The same
+    /// start run is idempotent: holding it twice cannot deliver it twice.
+    #[tokio::test]
+    async fn a_restart_holds_a_fired_message_for_a_paused_bot() {
+        let f = Fixture::new();
+        let e = f.schedule("survived the restart", 60_000);
+        let current = f.hub.store.entry(&e.id).unwrap();
+        let mut data = current.data.clone();
+        data["status"] = "queued".into();
+        data["scheduledFired"] = true.into();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("notBefore");
+        }
+        f.hub.store.flip_scheduled(&e.id, Some(2), &data, current.rev).unwrap().expect("the fire lands");
+        // The user paused the bot before the host stopped: the flag is saved, and start closes admission.
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        f.hub.store.expire_pending().unwrap();
+        dispatch_pending(&f.hub).unwrap();
+        dispatch_pending(&f.hub).unwrap();
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "recovery held it for the resume");
+        assert!(held.data["notBefore"].is_i64());
+        assert!(f.hub.store.scheduled_dispatched().unwrap().is_empty(), "the outbox no longer holds it");
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
+        // While still paused, a sweep keeps holding it.
+        sweep(&f.hub).unwrap();
+        assert_eq!(f.status_of(&e.id), "scheduled");
+
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.prompts().len() == 1 && f.status_of(&e.id) == "sent").await;
+        dispatch_pending(&f.hub).unwrap();
+        sweep(&f.hub).unwrap();
+        assert_eq!(f.prompts().len(), 1, "exactly one delivery: {:?}", f.prompts());
+        assert!(f.prompts()[0].contains("survived the restart"), "{:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// An ordinary `/side` typed into a paused bot is not a deferred delivery: it falls through to the side
+    /// handler's own refusal, so the user still gets the pause notice and nothing is held to run later.
+    #[tokio::test]
+    async fn a_side_question_typed_into_a_paused_bot_still_gets_the_notice() {
+        let f = Fixture::new();
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        let cfg = f.hub.store.bot("b").unwrap().unwrap().config;
+        let typed = crate::chat::messages::post(&f.hub, &cfg, json!({"text": "/side what now"})).unwrap();
+        crate::chat::messages::hand_on(&f.hub, &cfg, &typed).unwrap();
+        // `history` keeps notices; `recent_talk` is what an answer is written from and leaves them out.
+        let all = f.hub.store.history("b", i64::MAX, 40).unwrap();
+        assert!(
+            all.iter().any(|row| row.data["text"].as_str().is_some_and(|t| t.contains("the bot is paused"))),
+            "a paused side question typed now must still say why: {all:?}"
+        );
+        assert_eq!(f.status_of(&typed.id), "sent", "it is not held for the resume: {:?}", f.status_of(&typed.id));
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The pause can land between `hand_on`'s first look and the side handler's own check. The handler then refuses
+    /// and spends nothing, and `hand_on` holds the row for the resume instead of marking a refused aside `sent`.
+    #[tokio::test]
+    async fn a_pause_that_reaches_the_side_handler_itself_still_holds_the_row() {
+        let f = Fixture::new();
+        let e = f.schedule("/side what is the status", 1);
+        let queued = f.hub.store.entry(&e.id).unwrap();
+        let mut data = queued.data.clone();
+        data["status"] = "queued".into();
+        data["side"] = true.into();
+        data["scheduledFired"] = true.into();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("notBefore");
+            o.remove("scheduledAt");
+        }
+        let fired = f.hub.store.flip_scheduled(&e.id, Some(2), &data, queued.rev).unwrap().expect("the flip lands");
+        // Already paused when `hand_on` runs: the handler's own check is what refuses it. The `paused` check in
+        // `hand_on` is not consulted separately, so this is the handler's refusal, not the early one.
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        let cfg = f.hub.store.bot("b").unwrap().unwrap().config;
+        assert!(!crate::chat::side::handle(&f.hub, &cfg, &fired), "the handler refuses a paused aside");
+        assert_eq!(f.status_of(&e.id), "queued", "the handler wrote nothing: {:?}", f.status_of(&e.id));
+        // A deferred question is held for the resume, so it says nothing the user would have to act on.
+        let all = f.hub.store.history("b", i64::MAX, 40).unwrap();
+        assert!(
+            !all.iter().any(|row| row.data["text"].as_str().is_some_and(|t| t.contains("the bot is paused"))),
+            "a held aside tells the user to ask again: {all:?}"
+        );
+        // `hand_on` is what puts it back on its clock, exactly as it does for its own early check.
+        crate::chat::messages::hand_on(&f.hub, &cfg, &fired).expect("the hand-on runs");
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "the refused aside is held: {:?}", held.data);
+        assert!(held.data["scheduledFired"].is_null(), "it goes back to the outbox sweep");
+        assert!(held.data["notBefore"].is_i64());
+
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.status_of(&e.id) == "sent").await;
+        assert_eq!(f.status_of(&e.id), "sent", "the resume answered it");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The hold the started answer's job uses when a pause lands before it can check: the fired row goes back on
+    /// its clock instead of staying `sent` with nothing to recover it. That the job reaches this state is pinned
+    /// above by `hand_on_leaves_a_fired_aside_holdable_by_the_job`; this pins what the hold does to it.
+    #[tokio::test]
+    async fn the_hold_a_started_side_job_uses_puts_the_fired_row_back_on_its_clock() {
+        let f = Fixture::new();
+        let e = f.schedule("/side what is the status", 1);
+        let queued = f.hub.store.entry(&e.id).unwrap();
+        let mut data = queued.data.clone();
+        data["status"] = "queued".into();
+        data["side"] = true.into();
+        data["scheduledFired"] = true.into();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("notBefore");
+            o.remove("scheduledAt");
+        }
+        let fired = f.hub.store.flip_scheduled(&e.id, Some(2), &data, queued.rev).unwrap().expect("the flip lands");
+        // Held back before the async job can start its own pause check: this is the row the `Paused` arm holds.
+        assert!(hold_if_fired(&f.hub, &fired.id), "the fired aside is the outbox's, so a late pause can hold it");
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled");
+        assert!(held.data["scheduledFired"].is_null());
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
+
+        f.until(|| f.status_of(&e.id) == "sent").await;
+        assert_eq!(f.status_of(&e.id), "sent", "the sweep answers it once");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The state the async aside job's pause check acts on, produced by the real path: `hand_on` flips a delivered
+    /// aside to `sent` with `mark_sent`, which keeps the outbox mark. So a pause that lands after `hand_on` returns
+    /// is still holdable, and the question is not consumed.
+    #[tokio::test]
+    async fn hand_on_leaves_a_fired_aside_holdable_by_the_job() {
+        let f = Fixture::new();
+        let e = f.schedule("/side what is the status", 1);
+        let queued = f.hub.store.entry(&e.id).unwrap();
+        let mut data = queued.data.clone();
+        data["status"] = "queued".into();
+        data["side"] = true.into();
+        data["scheduledFired"] = true.into();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("notBefore");
+            o.remove("scheduledAt");
+        }
+        let fired = f.hub.store.flip_scheduled(&e.id, Some(2), &data, queued.rev).unwrap().expect("the flip lands");
+        let cfg = f.hub.store.bot("b").unwrap().unwrap().config;
+        // The real hand-on: it answers the aside and marks its row sent.
+        crate::chat::messages::hand_on(&f.hub, &cfg, &fired).expect("the hand-on runs");
+        let delivered = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(delivered.data["status"], "sent", "the answer started: {:?}", delivered.data);
+        assert_eq!(
+            delivered.data["scheduledFired"], true,
+            "marking it sent must keep the outbox mark, or a later pause cannot hold it: {:?}",
+            delivered.data
+        );
+        // The pause lands after `hand_on` returned but before the job's own check: it is still holdable.
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        assert!(hold_if_fired(&f.hub, &e.id), "a delivered-but-marked aside is holdable");
+        assert_eq!(f.status_of(&e.id), "scheduled", "back on its clock for the resume");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A plain message typed into a paused chat is still cancelled with the notice: the hold is only for a
+    /// fired scheduled delivery, never for an ordinary send.
+    #[tokio::test]
+    async fn an_ordinary_message_into_a_paused_chat_is_still_cancelled() {
+        let f = Fixture::new();
+        let before = f.hub.store.max_turn("b") + 1;
+        let ordinary = f
+            .hub
+            .add_entry(&Lane::main("b"), EntryKind::User, before, &json!({"text": "typed", "status": "queued"}))
+            .unwrap();
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        assert!(!hold_if_fired(&f.hub, &ordinary.id), "an ordinary send is not held");
+        assert_eq!(f.status_of(&ordinary.id), "queued", "the helper wrote nothing");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A fired row can pass both pause paths: the actor refuses `Cmd::Send`, the message is held, and then the turn
+    /// it was queued for reaches setup and pauses too. The second call must see the held row (its `scheduledFired`
+    /// mark is gone) and leave it alone rather than cancelling the delivery the first call saved.
+    #[tokio::test]
+    async fn a_second_pause_guard_does_not_cancel_a_row_the_first_one_held() {
+        let f = Fixture::new();
+        let e = f.schedule("held twice", 1);
+        let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap())
+            .unwrap()
+            .expect("the fire lands");
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        assert!(hold_if_fired(&f.hub, &fired.id), "the first guard holds it");
+        assert_eq!(f.status_of(&e.id), "scheduled");
+        assert!(hold_if_fired(&f.hub, &fired.id), "the second guard leaves the held row alone");
+        let held = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(held.data["status"], "scheduled", "still waiting for the resume: {:?}", held.data);
+        assert!(held.data["notBefore"].is_i64());
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
+
+        f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
+        f.until(|| f.prompts().len() == 1 && f.status_of(&e.id) == "sent").await;
+        assert!(f.prompts()[0].contains("held twice"), "{:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 
     /// A host that stops between the flip and the hand-on of a scheduled aside leaves the queued outbox row: the

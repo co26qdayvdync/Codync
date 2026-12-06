@@ -300,6 +300,9 @@ impl Actor {
         // thread started: what the user wants forgotten, the bot does in the chat.
         let asked = self.hub.runtime(&self.cfg.id).message.filter(|_| !self.cfg.is_thread());
         memory::turns::begin_turn(&self.cfg, &sid, asked);
+        // The row has its `sent` stamp and the prompt has not been admitted: a pause landing here is the setup path
+        // `start_paused` takes. A test arms this point to hold the turn inside that window.
+        super::race_gate::wait("before_prompt_admission").await;
         // Admission is the last gate before the prompt. A pause that began during session setup has closed it, and
         // one that begins after this point waits until the prompt has reached the agent before it returns.
         super::race_gate::wait("before_prompt_admission").await;
@@ -324,6 +327,10 @@ impl Actor {
         };
         let answer = answer?;
         drop(admission);
+        // The prompt is with the agent: this row is no longer the outbox's, so a later pause cannot put it back on
+        // the clock and deliver it again. Cleared after the write, not at admission, so a write that fails leaves the
+        // mark for `start_paused` to hold instead of cancelling a delivery that never reached the agent.
+        self.forget_scheduled_fired();
         self.prompt_id = Some(answer.id());
         if std::mem::take(&mut self.relay.handing_off) {
             self.handed_off(true);
@@ -356,6 +363,26 @@ impl Actor {
     fn told_to_thread(&self, entry_ids: &[String]) -> usize {
         let entries: Vec<_> = entry_ids.iter().filter_map(|id| self.hub.store.entry(id)).collect();
         work::Passed::kept(entries.iter().map(|e| &e.data))
+    }
+
+    /// Drops the outbox's mark from this turn's entries now that the prompt is with the agent. It meant "fired and
+    /// not yet delivered"; leaving it on a delivered row would let a later pause read the row as still waiting and
+    /// put it back on the clock, delivering it a second time.
+    fn forget_scheduled_fired(&self) {
+        for id in &self.turn_entries {
+            if self.hub.store.entry(id).is_none_or(|e| e.data["scheduledFired"] != true) {
+                continue;
+            }
+            if let Err(error) = self.hub.edit_entry(id, |cur| {
+                let Some(o) = cur.data.as_object_mut() else { return Ok(false) };
+                Ok(o.remove("scheduledFired").is_some())
+            }) {
+                tracing::warn!(
+                    bot = %self.cfg.id, entry = %id, error = format!("{error:#}"),
+                    "couldn't clear the outbox mark from a delivered message"
+                );
+            }
+        }
     }
 
     /// A thread's turn for what the user wrote to its thread (`written`) begins: its task keeps their words for its

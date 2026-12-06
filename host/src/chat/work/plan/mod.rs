@@ -199,13 +199,22 @@ pub(super) fn held(tasks: &[Task], task: &Task) -> bool {
 
 /// `/plan <topic>`, saved in `cfg`'s chat as `e`: opens the plan thread with the chat's last messages, and a notice
 /// under the message opens it. Off the async workers: its agent may need a copy of the folder.
-pub fn handle_command(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
+/// Opens a plan thread from `/plan <topic>`. `false` when the pause refused it and nothing was spent.
+pub fn handle_command(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
     let topic = e.data["text"].as_str().and_then(parse).unwrap_or_default().to_owned();
     if topic.is_empty() {
         notice(hub, cfg, "Write what to plan after `/plan`.", NoticeStyle::Info, None);
-        return;
+        return true;
+    }
+    if hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner()) {
+        // A deferred plan command is held for the resume and says nothing the user would have to act on.
+        if e.data["scheduledFired"] != true {
+            notice(hub, cfg, crate::chat::side::PAUSED, NoticeStyle::Info, None);
+        }
+        return false;
     }
     let quote = e.data["replyTo"]["text"].as_str().map(str::to_owned);
+    let entry_id = (e.data["scheduledFired"] == true).then(|| e.id.clone());
     let (hub, cfg) = (hub.clone(), cfg.clone());
     tokio::task::spawn_blocking(move || {
         let context = crate::chat::side::snapshot(&hub.store, &cfg.id).ok().map(|snapshot| match quote {
@@ -214,8 +223,24 @@ pub fn handle_command(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
         });
         let opening =
             Opening { title: topic.clone(), brief: topic, context, setup: Setup::default(), via: Via::Command };
+        // The pause can close admission between the check above and this, which runs off the worker pool. Nothing
+        // has been spent yet, so a fired command goes back on its clock instead of opening a thread the pause would
+        // then cancel.
+        if hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner()) {
+            if let Some(id) = &entry_id {
+                crate::chat::schedule::hold_if_fired(&hub, id);
+                return;
+            }
+            opened(&hub, &cfg, Err(anyhow!(crate::chat::side::PAUSED)));
+            return;
+        }
         opened(&hub, &cfg, open(&hub, &cfg.id, opening));
+        // The command is settled — a thread opened or it was refused for good — so it is no longer the outbox's.
+        if let Some(id) = &entry_id {
+            crate::chat::schedule::delivered(&hub, id);
+        }
     });
+    true
 }
 
 /// Says in `cfg`'s chat how opening a plan thread went: a notice that opens it, or why it didn't open.
