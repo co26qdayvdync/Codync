@@ -4,8 +4,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 import type { Entry } from '@shared/models'
-import type { HostTransport } from '../client/host-client'
-import { HostClient } from '../client/host-client'
+import type { HostEvent, HostTransport } from '../client/host-client.ts'
 
 registerHooks({ resolve(specifier, context, nextResolve) {
   if (specifier.startsWith('@shared/')) return nextResolve(new URL(`../../shared/${specifier.slice(8)}.ts`, import.meta.url).href, context)
@@ -34,6 +33,7 @@ Object.assign(globalThis, {
 
 const { BotStore } = await import('./bot-store.ts')
 const { normalizeBot } = await import('../../shared/models.ts')
+const { HostClient } = await import('../client/host-client.ts')
 
 /** A promise the test settles after the roster has moved on. */
 function gate<T>() {
