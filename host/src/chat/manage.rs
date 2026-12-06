@@ -631,6 +631,12 @@ fn setup_patch(args: &Value, fallbacks: &[Fallback]) -> Result<Map<String, Value
     Ok(patch)
 }
 
+/// The model a change leaves a bot on (`stored`: its model now; none: the agent's default): the one `fields` sets,
+/// or else its own.
+fn model_after<'a>(fields: &'a Map<String, Value>, stored: Option<&'a str>) -> Option<&'a str> {
+    fields.get("model").map_or(stored, Value::as_str)
+}
+
 /// `routines` for `bot` (empty for a new one), checked the way `save_routine` checks them, with a line for each on the
 /// approval card.
 fn routines(hub: &Hub, bot: &str, args: &Value, manager: &BotConfig) -> Result<(Vec<Value>, Vec<String>)> {

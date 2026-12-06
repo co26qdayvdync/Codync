@@ -595,7 +595,9 @@ impl Actor {
                     continue;
                 }
                 Some(Queued::RemoteReview { .. }) => {
-                    let Some(Queued::RemoteReview { text, refusal_id, hops, control }) = self.queue.pop_front() else {
+                    let Some(Admitted { item: Queued::RemoteReview { text, refusal_id, hops, control }, epoch }) =
+                        self.queue.pop_front()
+                    else {
                         unreachable!("front is a hop-review wake")
                     };
                     if !self.hub.team.refusal_open(refusal_id) {
@@ -607,7 +609,7 @@ impl Actor {
                     // The chain's real hop count. Not zero: hop 0 would skip the usage brake.
                     self.reply_hops = Some(hops);
                     self.host_turn = Some(HostTurn::RemoteReview);
-                    if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx).await {
+                    if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx, epoch).await {
                         self.start_error(e, done_tx).await;
                     }
                     continue;

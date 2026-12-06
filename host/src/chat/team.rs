@@ -795,7 +795,8 @@ fn lead_notice(
 ) -> Result<()> {
     let id = uuid::Uuid::new_v4().to_string();
     let back = Back::Lift(roll);
-    let mut lifetime = MessageLifetime::new(hub, &id, shown, back, &lead.name, 0);
+    // A lead notice is not a request: it carries no chain of its own, so its hops stay 0.
+    let mut lifetime = MessageLifetime::new(hub, &id, shown, back, &lead.name, hub.pause.epoch(&lead.id), 0);
     let exchange = Exchange {
         request: &id,
         source: &source.id,
