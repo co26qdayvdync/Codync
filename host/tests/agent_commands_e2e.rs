@@ -52,7 +52,8 @@ async fn a_reopened_session_keeps_the_commands_the_agent_lists_while_it_loads() 
     // The agent lists the command without a source. The host adds one when it serves the list.
     assert_eq!(
         common::bot(&host.snapshot().await, &bot)["agentCommands"],
-        json!([{"name": "outline", "description": "Outline the work", "source": "command"}])
+        json!([{"name": "outline", "description": "Outline the work", "source": "command"}]),
+        "a saved list with no source is still served with one"
     );
 }
 
