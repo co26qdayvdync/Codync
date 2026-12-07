@@ -231,7 +231,7 @@ pub fn handle_command(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
                 match crate::chat::schedule::hold_if_fired(&hub, id) {
                     // On its clock again: it waits silently for the resume.
                     crate::chat::schedule::PauseHold::Waiting => return,
-                    // Nothing would recover it: take it back, and the refusal below says why.
+                    // The hold could not be written: take it back, and the refusal below says why.
                     crate::chat::schedule::PauseHold::Lost => crate::chat::schedule::cancel_lost(&hub, id),
                     crate::chat::schedule::PauseHold::NotFired => {}
                 }

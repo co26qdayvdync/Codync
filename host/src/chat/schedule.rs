@@ -195,8 +195,9 @@ pub(crate) enum PauseHold {
     /// It was a fired delivery and the hold could not be written, so the caller must cancel it and tell the user.
     /// A failed write leaves the row in whatever status it already had, and the two are not equivalent: `queued`
     /// would be recovered by `dispatch_pending` at the next start, `sent` by nothing at all. Rather than branch on
-    /// a status that only the failed write can distinguish, every failed hold answers the same way and the message
-    /// is cancelled aloud — a delivery retried after a restart would be one the user was told to stop expecting.
+    /// that status — which can change again before the cancel lands, since a `mark_sent` elsewhere takes the same
+    /// lock — every failed hold answers the same way and the message is cancelled aloud: a delivery retried after a
+    /// restart would be one the user was told to stop expecting.
     Lost,
 }
 
@@ -1579,8 +1580,8 @@ mod tests {
         }
         // The row the hold could not save is cancelled, and the chat says so rather than leaving it in silence.
         assert_eq!(f.status_of(&e.id), "cancelled", "a failed hold cancels the row");
-        // The outbox mark goes with it: only `cancel_lost` removes it, so this is what tells the `Lost` arm apart
-        // from the ordinary fall-through, which leaves the mark on a row it cancels.
+        // The outbox mark goes with it. On this path no other arm removes it, so this is what tells `Lost` apart
+        // from the ordinary fall-through below, which leaves the mark on the row it cancels.
         assert!(
             f.hub.store.entry(&e.id).unwrap().data["scheduledFired"].is_null(),
             "the cancel drops the outbox mark, so nothing reads the row as still waiting"
