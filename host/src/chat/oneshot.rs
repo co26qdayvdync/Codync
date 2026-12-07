@@ -14,6 +14,19 @@ use std::time::Duration;
 const TIMEOUT: Duration = Duration::from_mins(3);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The job stopped because its bot was paused: it spent nothing, and its caller's own pause check could not see a
+/// pause that landed since (before the agent started, or while it and its session were being set up).
+#[derive(Debug)]
+pub struct Paused;
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the bot is paused")
+    }
+}
+
+impl std::error::Error for Paused {}
+
 /// Whether the throwaway agent may use tools. A side question (`chat::side`) must not, and only Claude's adapter
 /// can be opened with none: a harness that can't is refused rather than run with its own tools.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +85,17 @@ async fn job(
     tools: Tools,
     model: JobModel,
 ) -> Result<String> {
+    // The generation this job runs under, read before anything else: the open check below and the prompt write further
+    // on are both admitted against it, so a pause that runs its whole course (pause and resume) while the agent and its
+    // session are being set up still refuses this job — a resume does not move the generation back.
+    let epoch = hub.pause.epoch(cfg.owner());
+    // Paused, or a pause transaction that has already closed admission: the job would spend, so it starts nothing at
+    // all (not even the agent). The flag alone is not enough here: `Pause::block` closes admission first and saves
+    // the flag after it has waited for a prompt write already in progress. It sits in `job` so every entry point
+    // (`one_shot_with`, `one_shot_on`) is gated, the model-picked one included.
+    if hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner()) {
+        return Err(Paused.into());
+    }
     let cwd = crate::service::data_dir().join("background");
     tokio::fs::create_dir_all(&cwd).await?;
     let cwd = cwd.to_string_lossy().into_owned();
@@ -127,8 +151,35 @@ async fn job(
         if conn.adapter() != Adapter::Claude || gateway || matches!(model, JobModel::AsSet) {
             crate::agent::bot::select_model(&acp, &res, &sid, cfg).await?;
         }
-        let prompt =
-            async { acp.session(&sid).prompt(json!([{"type": "text", "text": text}])).await?.response().await };
+        // Unlocking the vault, starting the agent and opening its session take time, and a pause can land while they
+        // do: this prompt would spend for a paused bot, so it is admitted against the generation the job started
+        // under. The ticket is taken in the same transaction as the pause's `block`, so a pause that lands after this
+        // point waits for the write rather than racing it, and a pause that began earlier (or a resume that followed
+        // one) refuses it with no await in between. The write is bounded like a turn's (`PROMPT_WRITE_TIMEOUT`), so a
+        // pipe the agent stopped reading cannot hold a pause past its own deadline and then land after it: the agent
+        // is killed instead, which is the one thing that makes the write impossible rather than merely late. The job
+        // never hears the pause after the write: it runs on a connection of its own, outside the bot's actor, so a
+        // pause saved then leaves it streaming to its own timeout (`TIMEOUT`, three minutes). Cancelling that running
+        // job on a pause notice is the follow-up that bounds this one.
+        let prompt = async {
+            let admission = hub.pause.admit_prompt(cfg.owner(), epoch).ok_or_else(|| anyhow::Error::new(Paused))?;
+            let written = tokio::time::timeout(
+                crate::hub::PROMPT_WRITE_TIMEOUT,
+                acp.session(&sid).prompt(json!([{"type": "text", "text": text}])),
+            )
+            .await;
+            let Ok(answer) = written else {
+                drop(admission);
+                acp.kill().await;
+                bail!(
+                    "the background job's agent didn't accept the prompt within {}s",
+                    crate::hub::PROMPT_WRITE_TIMEOUT.as_secs()
+                );
+            };
+            let answer = answer?;
+            drop(admission);
+            answer.response().await
+        };
         tokio::pin!(prompt);
         let deadline = tokio::time::sleep(TIMEOUT);
         tokio::pin!(deadline);
@@ -151,6 +202,12 @@ async fn job(
         reply(answer, out)
     }
     .await;
+    // A pause that began after this job was admitted leaves the job running (see the comment on its prompt write), but
+    // its answer is not the paused bot's: the generation moved, so nothing uses it. Callers already read `Paused` as
+    // "waits for the resume", and this makes that hold even when the resume finished before the answer did - a resume
+    // does not move the generation back.
+    let generation = hub.pause.generation(cfg.owner());
+    let result = if generation.blocked || generation.epoch != epoch { Err(anyhow::Error::new(Paused)) } else { result };
     if let Some(sid) = opened.filter(|_| conn.deletes_sessions() && conn.adapter() != Adapter::Claude) {
         forget(&acp, &cfg.id, &sid).await;
     }
@@ -238,7 +295,58 @@ fn collect(inc: Option<Incoming>, out: &mut String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::Hub;
+    use crate::remote::identity::Identity;
+    use crate::store::{BotConfig, Store};
     use codync_agent::acp::RpcError;
+    use serde_json::json;
+
+    /// A paused bot's background job spends nothing: the check is before the agent starts, so the backend named here
+    /// (which cannot launch) is never reached. If it were, the call would fail with that launch error instead.
+    #[tokio::test]
+    async fn a_paused_bot_starts_no_background_job() {
+        let dir = std::env::temp_dir().join(format!("codync-oneshot-paused-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "oneshot-paused".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        let cfg: BotConfig = serde_json::from_value(json!({
+            "id": "b",
+            "name": "b",
+            "backend": "not-an-agent",
+            "cwd": dir,
+            "paused": true,
+        }))
+        .unwrap();
+        hub.store.save_bot(&cfg).unwrap();
+
+        let error = one_shot(&hub, &cfg, "system", "user").await.unwrap_err();
+        assert!(error.downcast_ref::<Paused>().is_some(), "the job reports a pause, not a launch failure: {error:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pause transaction that has closed admission but not yet saved the flag: the job stays unstarted too, which is
+    /// the window `Pause::block` opens while it waits for a turn's prompt write.
+    #[tokio::test]
+    async fn a_pause_in_flight_starts_no_background_job() {
+        let dir = std::env::temp_dir().join(format!("codync-oneshot-blocked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let hub = Hub::new(store, "oneshot-blocked".into(), Identity::load_or_create(&dir).unwrap(), "test".into(), 0);
+        let cfg: BotConfig = serde_json::from_value(json!({
+            "id": "b",
+            "name": "b",
+            "backend": "not-an-agent",
+            "cwd": dir,
+        }))
+        .unwrap();
+        hub.store.save_bot(&cfg).unwrap();
+        hub.pause.block("b");
+        assert!(!hub.paused("b"), "the flag is not saved yet");
+        let error = one_shot(&hub, &cfg, "system", "user").await.unwrap_err();
+        assert!(error.downcast_ref::<Paused>().is_some(), "a closed admission is a pause: {error:#}");
+        hub.pause.unblock("b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn claudes_job_gets_the_settings_env_and_no_haiku_behind_a_gateway() {

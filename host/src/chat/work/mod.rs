@@ -212,6 +212,45 @@ impl Work {
     }
 }
 
+/// The bot was just paused: a request that had not started is answered now, and a routine task whose run the pause
+/// cancelled leaves the box. The threads already working it stop through their own actors.
+pub fn paused(hub: &Hub, bot: &str) {
+    // One change of the box, so an insert that is checking the pause generation cannot land between the snapshot
+    // and the removal.
+    let refused = match tasks::change(hub, bot, |tasks| {
+        let ids: Vec<String> = tasks
+            .iter()
+            .filter(|task| task.status == Status::Waiting)
+            .filter(|task| matches!(task.source, Source::Request { .. }))
+            .map(|task| task.id.clone())
+            .collect();
+        let refused: Vec<crate::chat::team::BotRequest> = {
+            let mut requests = hub.work.requests.locked();
+            ids.iter().filter_map(|id| requests.remove(id)).collect()
+        };
+        tasks.retain(|task| {
+            if task.status != Status::Waiting {
+                return true;
+            }
+            match &task.source {
+                Source::Request { .. } => !ids.contains(&task.id),
+                Source::Routine { run, .. } => hub.routines.waits(run),
+                Source::Bot | Source::User => true,
+            }
+        });
+        Ok(refused)
+    }) {
+        Ok(refused) => refused,
+        Err(error) => {
+            host_error!(hub, "couldn't clear a paused bot's box", bot, error = format!("{error:#}"));
+            return;
+        }
+    };
+    for request in refused {
+        request.complete(Err(crate::chat::team::no_reply::not_started("this bot is paused")), false);
+    }
+}
+
 /// The hop that work `bot`'s running turn adds, or has go on, takes in its chain (work that goes on in a row with no
 /// message of the user's in between: a report's turn adding the next task, or telling an ended thread to go on). Near
 /// the usage limit of `bot`'s agent or the one its threads start on, the chain pauses (`limit`): the user gets the
@@ -230,6 +269,16 @@ pub fn of(store: &Store, bot: &str) -> Vec<BotConfig> {
     });
     let mut threads: Vec<BotConfig> =
         rows.into_iter().map(|r| r.config).filter(|c| c.in_box() && c.thread_of.as_deref() == Some(bot)).collect();
+    threads.sort_by_key(|c| c.created_at);
+    threads
+}
+
+/// Every thread a pause of `bot` has to reach: its box's threads, and its group chats, which aren't the
+/// box's (`chat::group::chats`). A group turn runs in its member's chat there, so a pause that reached only the
+/// box left an in-flight group turn running. `of` stays the box's own list for the callers that work its tasks.
+pub fn pause_targets(store: &Store, bot: &str) -> Vec<BotConfig> {
+    let mut threads = of(store, bot);
+    threads.extend(crate::chat::group::chats::all(store).into_iter().filter(|c| c.thread_of.as_deref() == Some(bot)));
     threads.sort_by_key(|c| c.created_at);
     threads
 }
@@ -358,6 +407,21 @@ fn task_of(store: &Store, cfg: &BotConfig) -> Option<Task> {
     tasks::of_thread(&tasks::load(store, cfg.thread_of.as_deref()?), &cfg.id).cloned()
 }
 
+/// A host brief for `cfg`'s own work that a pause refused before it started: the request ends as not started with
+/// the pause's reason, so the bot that asked hears why rather than "stopped" or a wait that outlives the pause.
+pub fn refuse_request(hub: &Hub, cfg: &BotConfig, why: &str) {
+    let Some(task) = task_of(&hub.store, cfg) else { return };
+    if let Some(request) = hub.work.requests.locked().remove(&task.id) {
+        request.complete(Err(crate::chat::team::no_reply::not_started(why)), false);
+    }
+}
+
+/// Whether `cfg`'s current task came from another bot's request: the coordination a pause refuses at once, unlike a
+/// routine's run (which the pause cancels through the routine's own schedule) or the bot's own work.
+pub fn in_request(hub: &Hub, cfg: &BotConfig) -> bool {
+    task_of(&hub.store, cfg).is_some_and(|task| matches!(task.source, Source::Request { .. }))
+}
+
 /// The project folder the task of thread `cfg` was set to work in, when it names one.
 pub fn task_folder(store: &Store, cfg: &BotConfig) -> Option<String> {
     task_of(store, cfg)?.setup.cwd
@@ -436,7 +500,7 @@ pub fn turn_over(hub: &Arc<Hub>, bot: &str, stopped: bool) {
             tracing::warn!(bot, error = format!("{error:#}"), "couldn't drop a stopped turn's work");
         }
     }
-    dispatch::run(hub, bot, Some(bot));
+    dispatch::run(hub, bot, Some(bot), None);
 }
 
 /// Thread `cfg`'s turn ended: its task says how, its result goes where its source reads it (the bot's own work: a
@@ -450,7 +514,7 @@ pub fn finished(hub: &Arc<Hub>, cfg: &BotConfig, outcome: Outcome) -> bool {
     // A group chat has no task: its room turn's end is the room's (`chat::group`).
     let Some(bot) = cfg.thread_of.as_deref().filter(|_| cfg.in_box()) else { return false };
     let (owner, thread) = (bot.to_owned(), cfg.id.clone());
-    let next = move |hub: &Arc<Hub>| dispatch::run(hub, &owner, Some(&thread));
+    let next = move |hub: &Arc<Hub>| dispatch::run(hub, &owner, Some(&thread), None);
     let left = matches!(outcome, Outcome::Waiting { .. });
     let mut goes_on = false;
     let mut settled = None;
@@ -554,7 +618,7 @@ fn overdue(hub: &Arc<Hub>, bot: &str, thread: &str) {
                 settled_event(hub, &row.config, why, "overdue");
             }
             let (owner, thread) = (bot.to_owned(), thread.to_owned());
-            close(hub, bot, over, move |hub| dispatch::run(hub, &owner, Some(&thread)));
+            close(hub, bot, over, move |hub| dispatch::run(hub, &owner, Some(&thread), None));
         }
         Ok(None) => {}
         Err(error) => {
