@@ -182,7 +182,7 @@ With Near the limit or a size, nothing summarizes the chat or starts it over bef
 
 ## Pausing a bot
 
-A paused bot answers nothing and spends nothing until you resume it. A message sent to it is refused with a notice in its chat, a turn it is working on stops, and its queued routine runs are cancelled (its schedules continue from their next trigger after the resume). A bot that messages it hears that it is paused. Its history, settings, memory and files stay as they are, and resuming it picks up where things left off.
+A paused bot answers nothing and spends nothing until you resume it. A message sent to it is refused with a notice in its chat, a turn it is working on stops, and its queued routine runs are cancelled (its schedules continue from their next trigger after the resume). A message you scheduled for a time that passes while it is paused is not refused: it waits, and goes out once when you resume it. A bot that messages it hears that it is paused. Its history, settings, memory and files stay as they are, and resuming it picks up where things left off.
 
 The one spend a pause cannot stop is a one-shot job whose prompt was already sent when the pause landed: naming a bot, a call title, or a dream. That job finishes on its own, within three minutes at most, and a pause saves the check as late as it can so most of those are refused instead.
 

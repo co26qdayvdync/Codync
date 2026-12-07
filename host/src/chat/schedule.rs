@@ -173,6 +173,13 @@ pub(crate) fn delivered(hub: &Arc<Hub>, entry_id: &str) {
 /// hold — the mark is gone by then, and a second guard call (the actor's refusal, then the turn's setup) must not
 /// cancel what the first one held. A row the user scheduled again is `scheduled` too, and cancelling that is equally
 /// wrong: it is waiting on the sweep, not on the actor that is refusing it.
+///
+/// When the hold itself cannot be written, the answer depends on what recovery can still do with the row, because
+/// the caller cancels it when this answers `false`:
+/// - `queued`: `dispatch_pending` at the next host start picks it up, so it is not lost and says nothing now.
+/// - `sent`: nothing recovers it (recovery selects only `queued`, and the sweep only takes `scheduled`), so the
+///   caller cancels it and tells the user. Answering `true` there would keep a row the outbox cannot reach and
+///   tell the user nothing at all.
 pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
     let Some(entry) = hub.store.entry(entry_id) else { return false };
     if entry.data["status"] == "scheduled" {
@@ -184,14 +191,16 @@ pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
     match hold_again(hub, &entry) {
         Ok(()) => true,
         Err(error) => {
-            // The row keeps its `scheduledFired` mark: `dispatch_pending` holds a queued one at the next start.
-            // Cancelling it on top of a failed write would lose the delivery outright.
             tracing::warn!(
                 entry = entry_id,
+                status = entry.data["status"].as_str().unwrap_or_default(),
                 error = format!("{error:#}"),
                 "couldn't hold a fired scheduled message for the resume"
             );
-            true
+            count_deliver_failure(hub, "hold");
+            // Only a row the fire left `queued` is still reachable by recovery; a `sent` one must be cancelled
+            // with a notice rather than quietly kept.
+            entry.data["status"] == "queued"
         }
     }
 }
@@ -1134,10 +1143,10 @@ mod tests {
         assert_eq!(held.data["status"], "scheduled", "the aside is held, not answered: {:?}", held.data);
         assert!(held.data["notBefore"].is_i64(), "it keeps its fire time for the resume");
         assert!(held.data["scheduledFired"].is_null(), "it never became the outbox's");
-        let history = f.hub.store.recent_talk("b", 40).unwrap();
+        let history = f.hub.store.history("b", i64::MAX, 40).unwrap();
         assert!(
             !history.iter().any(|row| row.data["text"].as_str().is_some_and(|t| t.contains("the bot is paused"))),
-            "the paused aside was answered with a notice instead of waiting: {history:?}"
+            "a held aside waits silently, not answered with a notice: {history:?}"
         );
 
         // Answered once, on the resume.
@@ -1363,6 +1372,73 @@ mod tests {
         f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
         assert!(hold_if_fired(&f.hub, &e.id), "a delivered-but-marked aside is holdable");
         assert_eq!(f.status_of(&e.id), "scheduled", "back on its clock for the resume");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A delivered message is the agent's, so the outbox mark goes once the prompt is accepted. Without this the
+    /// row would keep reading as "fired, not yet delivered", and a later pause that reads the mark could put an
+    /// already-answered message back on the clock.
+    #[tokio::test]
+    async fn a_delivered_message_drops_its_outbox_mark() {
+        let f = Fixture::new();
+        let e = f.schedule("delivered once", 1);
+        f.until(|| f.status_of(&e.id) == "sent").await;
+        f.until(|| !f.prompts().is_empty()).await;
+        // The mark is cleared by `forget_scheduled_fired` after the prompt write; give that write its moment.
+        for _ in 0..40 {
+            if f.hub.store.entry(&e.id).unwrap().data["scheduledFired"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let delivered = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(delivered.data["status"], "sent", "it was delivered: {:?}", delivered.data);
+        assert!(
+            delivered.data["scheduledFired"].is_null(),
+            "a delivered row must not keep the outbox mark: {:?}",
+            delivered.data
+        );
+        // The invariant that matters: nothing can treat it as still waiting.
+        assert!(!hold_if_fired(&f.hub, &e.id), "a delivered message is not held for a later resume");
+        assert_eq!(f.status_of(&e.id), "sent", "and it stays delivered");
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A pause that is already in place when the sweep runs must stop the sweep itself: the row is never flipped,
+    /// so the paused bot's actor is never handed it. This pins the sweep's own check; the downstream holds are
+    /// pinned by the tests above.
+    ///
+    /// The discriminator is the fire time. A skipped sweep leaves `notBefore` exactly where the fixture put it; a
+    /// fire that a downstream hold caught would have rewritten it to the moment of the hold. (A row revision would
+    /// not tell them apart: `next_rev` is one counter for the whole store, so any other test's write moves it.)
+    #[tokio::test]
+    async fn the_sweep_does_not_flip_a_due_row_while_its_bot_is_paused() {
+        let f = Fixture::new();
+        let e = f.schedule("never fired while paused", 1);
+        let due_at = f.hub.store.entry(&e.id).unwrap().data["notBefore"].clone();
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        assert!(f.hub.paused("b"), "the pause is saved");
+        // Well past the due time: several sweeps would have fired it and rewritten the clock.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        for _ in 0..20 {
+            sweep(&f.hub).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let row = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(row.data["status"], "scheduled", "the sweep left the due row alone: {:?}", row.data);
+        assert!(
+            row.data["scheduledFired"].is_null(),
+            "the sweep never flipped it, so no outbox mark was written: {:?}",
+            row.data
+        );
+        assert_eq!(
+            row.data["notBefore"], due_at,
+            "the paused sweep did not fire it and rewrite the clock: {:?}",
+            row.data
+        );
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);
     }
