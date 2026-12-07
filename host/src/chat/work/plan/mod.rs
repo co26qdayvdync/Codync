@@ -227,11 +227,17 @@ pub fn handle_command(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
         // has been spent yet, so a fired command goes back on its clock instead of opening a thread the pause would
         // then cancel.
         if hub.paused(&cfg.id) || hub.pause.blocked(cfg.owner()) {
-            if let Some(id) = &entry_id {
-                crate::chat::schedule::hold_if_fired(&hub, id);
+            if let Some(id) = &entry_id
+                && crate::chat::schedule::hold_if_fired(&hub, id)
+            {
                 return;
             }
+            // A typed command says why; a scheduled one whose hold failed says so too, since nothing will recover
+            // that row. Either way the command is settled, so it is no longer the outbox's.
             opened(&hub, &cfg, Err(anyhow!(crate::chat::side::PAUSED)));
+            if let Some(id) = &entry_id {
+                crate::chat::schedule::delivered(&hub, id);
+            }
             return;
         }
         opened(&hub, &cfg, open(&hub, &cfg.id, opening));

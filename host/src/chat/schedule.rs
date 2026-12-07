@@ -174,12 +174,11 @@ pub(crate) fn delivered(hub: &Arc<Hub>, entry_id: &str) {
 /// cancel what the first one held. A row the user scheduled again is `scheduled` too, and cancelling that is equally
 /// wrong: it is waiting on the sweep, not on the actor that is refusing it.
 ///
-/// When the hold itself cannot be written, the answer depends on what recovery can still do with the row, because
-/// the caller cancels it when this answers `false`:
-/// - `queued`: `dispatch_pending` at the next host start picks it up, so it is not lost and says nothing now.
-/// - `sent`: nothing recovers it (recovery selects only `queued`, and the sweep only takes `scheduled`), so the
-///   caller cancels it and tells the user. Answering `true` there would keep a row the outbox cannot reach and
-///   tell the user nothing at all.
+/// When the hold itself cannot be written the answer is `false`: every caller must then cancel the row and say so,
+/// or report the refusal. Answering `true` assumes `dispatch_pending` will recover it at the next start, but that
+/// only reaches a row still `queued`, and the status this reads can be stale — `mark_sent` runs on a separate path
+/// and can land between the read and the failed write, leaving a `sent` row that nothing recovers. A lost delivery
+/// the user is told about is the worst case otherwise; a silent loss is not.
 pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
     let Some(entry) = hub.store.entry(entry_id) else { return false };
     if entry.data["status"] == "scheduled" {
@@ -195,12 +194,10 @@ pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
                 entry = entry_id,
                 status = entry.data["status"].as_str().unwrap_or_default(),
                 error = format!("{error:#}"),
-                "couldn't hold a fired scheduled message for the resume"
+                "couldn't hold a fired scheduled message for the resume; the caller cancels it with a notice"
             );
             count_deliver_failure(hub, "hold");
-            // Only a row the fire left `queued` is still reachable by recovery; a `sent` one must be cancelled
-            // with a notice rather than quietly kept.
-            entry.data["status"] == "queued"
+            false
         }
     }
 }
@@ -1482,6 +1479,31 @@ mod tests {
         f.hub.update_bot(&json!({"id": "b", "paused": false})).unwrap();
         f.until(|| f.prompts().len() == 1 && f.status_of(&e.id) == "sent").await;
         assert!(f.prompts()[0].contains("held twice"), "{:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A hold never overwrites what someone else wrote. A user's cancel of the fired message is `cancelled` with the
+    /// mark gone, so the guard declines and the message stays cancelled: the pause must not put it back on the clock
+    /// and deliver something the user took back.
+    #[tokio::test]
+    async fn a_hold_does_not_put_a_user_cancelled_message_back_on_the_clock() {
+        let f = Fixture::new();
+        let e = f.schedule("taken back", 1);
+        let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap())
+            .unwrap()
+            .expect("the fire lands");
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        // The user takes it back after the fire, as another device does.
+        let mut cancelled = fired.data.clone();
+        cancelled["status"] = "cancelled".into();
+        if let Some(o) = cancelled.as_object_mut() {
+            o.remove("scheduledFired");
+        }
+        f.hub.set_entry(&e.id, &cancelled).unwrap();
+        assert!(!hold_if_fired(&f.hub, &e.id), "a cancelled row is not the pause's to hold");
+        assert_eq!(f.status_of(&e.id), "cancelled", "it stays taken back");
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);
     }

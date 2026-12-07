@@ -156,8 +156,10 @@ actor reading the message is caught by the actor's own admission, one that outli
 `start_paused`, and one that lands anywhere around a scheduled `/side` or `/plan` — before `hand_on`, inside
 its handler, or after the handler started the answer's job — is caught there, because no turn carries an
 aside. Each holds the fired row through `chat::schedule::hold_if_fired` instead of `cancelled`, so a
-delivery the user deferred is never lost, and a held aside waits silently rather than telling the user to
-ask again. A `/plan` typed into a paused bot is refused with that notice rather than opening a thread that
+delivery the user deferred is not lost, and a held aside waits silently rather than telling the user to
+ask again. That hold can itself fail to be written, and then the pause cancels the message with its notice
+rather than keeping a row nothing would recover: the user is told, which a silent loss would not do. A
+`/plan` typed into a paused bot is refused with that notice rather than opening a thread that
 would sit waiting for the resume; a scheduled one is held instead. Recovery holds the same way: a fired row
 found at start for a paused bot goes back on its clock instead of into an actor that would cancel it.
 
