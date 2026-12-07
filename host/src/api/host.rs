@@ -96,6 +96,10 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 "rev": hub.store.current_rev(),
                 "screen": hub.screen.state(),
                 "analytics": hub.analytics.state(),
+            });
+            // What this host's clients may do is a second literal: `json!` nests once per key, and
+            // the whole hello object in one literal passes the compiler's recursion limit.
+            let capabilities = json!({
                 // The user can start a thread with a bot themselves (`startThread`).
                 "startThread": true,
                 // A thread may start without a bot, on an agent the user names (`startThread` without `botId`).
@@ -139,7 +143,13 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
                 // Shells out to `tailscale`: keep it off the async workers.
                 "urls": tokio::task::spawn_blocking(move || crate::service::addresses(port)).await?,
                 "workflows": true,
+                // A message can be scheduled for later (`scheduleSend`; the sweep delivers it).
+                "scheduleSend": true,
+                // Every message still held for later, in any chat: the client's tray shows them without
+                // loading each chat's whole transcript (an old held message sits outside its window).
+                "held": hub.store.scheduled_pending()?,
             });
+            merge_keys(&mut hello, capabilities);
             // This host honours `updateBot`'s `paused`. Set after the literal: with every app capability above, one
             // more field in the `json!` expansion passes the compiler's recursion limit.
             //
@@ -147,8 +157,8 @@ pub(super) async fn call(hub: &Arc<Hub>, caller: &Caller, method: &str, b: Value
             // build that carries the feature says so here, so a client never has to infer it from a version. A host
             // that omits the field ignores `paused`, and the client shows no Pause for it.
             hello["botPause"] = true.into();
-            // `setThreadModel` also takes the thread's agent and login (`backend`, `loginProfile`). Set apart: the
-            // object above is as long as `json!` takes.
+            // `setThreadModel` also takes the thread's agent and login (`backend`, `loginProfile`). Set apart:
+            // the object above is as long as `json!` takes.
             hello["threadAgent"] = true.into();
             // `exportBots` writes this computer's bots to a file Import bots… reads.
             hello["botExport"] = true.into();
@@ -437,6 +447,13 @@ fn model_options_verdict(catalog: &Value, model: Option<&str>, options: &[(&str,
     match codync_agent::acp::models::check_options(catalog, model, options.iter().copied()) {
         Ok(()) => json!({"ok": true}),
         Err(_) => refused("settingsRejected"),
+    }
+}
+
+/// Adds every key of `src` to the object `dst`, for a payload built from more than one `json!`.
+fn merge_keys(dst: &mut Value, src: Value) {
+    if let (Some(dst), Value::Object(src)) = (dst.as_object_mut(), src) {
+        dst.extend(src);
     }
 }
 
