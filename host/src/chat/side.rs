@@ -138,10 +138,16 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>, e
             // goes back on its clock and waits for the resume instead of being lost with a notice; one typed now
             // says why it is not answered, since nothing will retry it.
             Err(error) if error.downcast_ref::<crate::chat::oneshot::Paused>().is_some() => {
-                if let Some(id) = &entry_id
-                    && crate::chat::schedule::hold_if_fired(&hub, id)
-                {
-                    return;
+                if let Some(id) = &entry_id {
+                    match crate::chat::schedule::hold_if_fired(&hub, id) {
+                        // On its clock again: it waits silently for the resume.
+                        crate::chat::schedule::PauseHold::Waiting => return,
+                        // Nothing would recover it: take it back now, and the notice below says why.
+                        crate::chat::schedule::PauseHold::Lost => {
+                            crate::chat::schedule::cancel_lost(&hub, id);
+                        }
+                        crate::chat::schedule::PauseHold::NotFired => {}
+                    }
                 }
                 (PAUSED.to_owned(), NoticeStyle::Info, crate::analytics::SideOutcome::Paused)
             }

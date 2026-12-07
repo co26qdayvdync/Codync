@@ -758,12 +758,17 @@ impl Actor {
         let mut told = false;
         for id in std::mem::take(&mut self.turn_entries) {
             // A scheduled message whose fire lost the race to this pause goes back on its clock for the resume
-            // (`chat::schedule::hold_if_fired`), like a fired delivery the actor refuses at `Cmd::Send`.
-            if crate::chat::schedule::hold_if_fired(&self.hub, &id) {
+            // (`chat::schedule::hold_if_fired`), like a fired delivery the actor refuses at `Cmd::Send`. One the
+            // hold could not save falls through to the cancel below, which tells the user (`told`).
+            if crate::chat::schedule::hold_if_fired(&self.hub, &id) == crate::chat::schedule::PauseHold::Waiting {
                 continue;
             }
             if let Some(mut entry) = self.hub.store.entry(&id) {
                 entry.data["status"] = "cancelled".into();
+                // The outbox mark goes with the status, so no later pass reads the row as one still waiting.
+                if let Some(o) = entry.data.as_object_mut() {
+                    o.remove("scheduledFired");
+                }
                 self.hub.set_entry(&id, &entry.data);
             }
             told = true;

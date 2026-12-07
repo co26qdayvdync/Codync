@@ -61,16 +61,20 @@ pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
             continue;
         }
         if paused(hub, &row.config) {
-            if let Err(error) = hold_again(hub, &entry) {
-                tracing::warn!(
-                    bot = %entry.bot_id,
-                    entry = %entry.id,
-                    error = format!("{error:#}"),
-                    "couldn't hold a recovered scheduled message for the resume; it stays held for the next start"
-                );
-                count_deliver_failure(hub, "recover");
+            match hold_again(hub, &entry) {
+                // Declined because the row moved on since the query: it is no longer waiting on this pause.
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        bot = %entry.bot_id,
+                        entry = %entry.id,
+                        error = format!("{error:#}"),
+                        "couldn't hold a recovered scheduled message for the resume; it stays held for the next start"
+                    );
+                    count_deliver_failure(hub, "recover");
+                    continue;
+                }
             }
-            continue;
         }
         if let Err(error) = crate::chat::messages::hand_on(hub, &row.config, &entry) {
             tracing::warn!(
@@ -133,7 +137,10 @@ fn paused(hub: &Hub, cfg: &BotConfig) -> bool {
 /// in — `queued` as the sweep left it, or `sent` once `start_turn` stamped its turn, which happens before the
 /// admission a pause refuses. A revision is deliberately not checked: a reaction from another device bumps it
 /// without touching the status, and refusing the hold then would leave the row neither delivered nor cancelled.
-fn hold_again(hub: &Arc<Hub>, entry: &crate::store::Entry) -> anyhow::Result<()> {
+///
+/// `false` when the guard declined: the row moved on (a cancel, a delivery already answered) and the pause must not
+/// put it back on the clock. The caller must not report that as a hold.
+fn hold_again(hub: &Arc<Hub>, entry: &crate::store::Entry) -> anyhow::Result<bool> {
     hub.edit_entry(&entry.id, |cur| {
         let started = matches!(cur.data["status"].as_str(), Some("queued" | "sent"));
         if !started || cur.data["scheduledFired"] != true {
@@ -145,8 +152,8 @@ fn hold_again(hub: &Arc<Hub>, entry: &crate::store::Entry) -> anyhow::Result<()>
             o.remove("scheduledFired");
         }
         Ok(true)
-    })?;
-    Ok(())
+    })
+    .map(|written| written.data["status"] == "scheduled" && written.data["scheduledFired"].is_null())
 }
 
 /// Drops the outbox mark from a row that has now been delivered. A fired aside is never a turn's entry, so no
@@ -168,37 +175,64 @@ pub(crate) fn delivered(hub: &Arc<Hub>, entry_id: &str) {
     }
 }
 
-/// Whether this row is a fired scheduled delivery a pause caught, so the caller must not cancel it. True for the
-/// row the fire left (`scheduledFired`, `queued` or `sent`) and for one already back on its clock after an earlier
-/// hold — the mark is gone by then, and a second guard call (the actor's refusal, then the turn's setup) must not
-/// cancel what the first one held. A row the user scheduled again is `scheduled` too, and cancelling that is equally
-/// wrong: it is waiting on the sweep, not on the actor that is refusing it.
-///
-/// When the hold itself cannot be written the answer is `false`: every caller must then cancel the row and say so,
-/// or report the refusal. Answering `true` assumes `dispatch_pending` will recover it at the next start, but that
-/// only reaches a row still `queued`, and the status this reads can be stale — `mark_sent` runs on a separate path
-/// and can land between the read and the failed write, leaving a `sent` row that nothing recovers. A lost delivery
-/// the user is told about is the worst case otherwise; a silent loss is not.
-pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> bool {
-    let Some(entry) = hub.store.entry(entry_id) else { return false };
+/// What a pause did with a fired scheduled delivery, so its caller knows whether it still owns the row and whether
+/// the user has yet to hear anything. A plain `bool` could not carry the third case, and guessing between them is
+/// how a delivery ends up stranding as `sent` with its mark and no notice.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PauseHold {
+    /// The row is `scheduled` again and the resume delivers it: the caller must not cancel it, and the user need
+    /// not be told, exactly as a message already waiting in the queue is not.
+    Waiting,
+    /// This row was not a fired delivery (or it is already back on its clock, or no longer exists): the caller
+    /// keeps whatever it would have done with it.
+    NotFired,
+    /// It was a fired delivery and the hold could not be written. Nothing will recover it — recovery takes only
+    /// `queued`, the sweep only `scheduled` — so the caller must cancel it and tell the user. This is reported
+    /// rather than guessed from the row's status, which can be stale: `mark_sent` runs on another path and can
+    /// land between this read and the failed write.
+    Lost,
+}
+
+/// Whether this row is a fired scheduled delivery a pause caught, and what became of it. See [`PauseHold`].
+pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> PauseHold {
+    let Some(entry) = hub.store.entry(entry_id) else { return PauseHold::NotFired };
     if entry.data["status"] == "scheduled" {
-        return true;
+        return PauseHold::Waiting;
     }
     if entry.data["scheduledFired"] != true {
-        return false;
+        return PauseHold::NotFired;
     }
     match hold_again(hub, &entry) {
-        Ok(()) => true,
+        // The guard declined because the row moved on: it is no longer this pause's to hold or to cancel.
+        Ok(false) => PauseHold::NotFired,
+        Ok(true) => PauseHold::Waiting,
         Err(error) => {
             tracing::warn!(
                 entry = entry_id,
                 status = entry.data["status"].as_str().unwrap_or_default(),
                 error = format!("{error:#}"),
-                "couldn't hold a fired scheduled message for the resume; the caller cancels it with a notice"
+                "couldn't hold a fired scheduled message for the resume; it is cancelled with a notice"
             );
             count_deliver_failure(hub, "hold");
-            false
+            PauseHold::Lost
         }
+    }
+}
+
+/// Cancels a fired delivery the pause could not hold, so nothing later reads it as still waiting. The caller says
+/// why in its own notice (a side answer's, a plan's, or the queue's pause notice), so this one writes none.
+pub(crate) fn cancel_lost(hub: &Arc<Hub>, entry_id: &str) {
+    if let Err(error) = hub.edit_entry(entry_id, |cur| {
+        cur.data["status"] = "cancelled".into();
+        let Some(o) = cur.data.as_object_mut() else { return Ok(false) };
+        o.remove("scheduledFired");
+        Ok(true)
+    }) {
+        tracing::warn!(
+            entry = entry_id,
+            error = format!("{error:#}"),
+            "couldn't cancel a fired message the pause could not hold"
+        );
     }
 }
 
@@ -1326,7 +1360,11 @@ mod tests {
         }
         let fired = f.hub.store.flip_scheduled(&e.id, Some(2), &data, queued.rev).unwrap().expect("the flip lands");
         // Held back before the async job can start its own pause check: this is the row the `Paused` arm holds.
-        assert!(hold_if_fired(&f.hub, &fired.id), "the fired aside is the outbox's, so a late pause can hold it");
+        assert_eq!(
+            hold_if_fired(&f.hub, &fired.id),
+            PauseHold::Waiting,
+            "the fired aside is the outbox's, so a late pause can hold it"
+        );
         let held = f.hub.store.entry(&e.id).unwrap();
         assert_eq!(held.data["status"], "scheduled");
         assert!(held.data["scheduledFired"].is_null());
@@ -1367,7 +1405,7 @@ mod tests {
         );
         // The pause lands after `hand_on` returned but before the job's own check: it is still holdable.
         f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
-        assert!(hold_if_fired(&f.hub, &e.id), "a delivered-but-marked aside is holdable");
+        assert_eq!(hold_if_fired(&f.hub, &e.id), PauseHold::Waiting, "a delivered-but-marked aside is holdable");
         assert_eq!(f.status_of(&e.id), "scheduled", "back on its clock for the resume");
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);
@@ -1397,7 +1435,11 @@ mod tests {
             delivered.data
         );
         // The invariant that matters: nothing can treat it as still waiting.
-        assert!(!hold_if_fired(&f.hub, &e.id), "a delivered message is not held for a later resume");
+        assert_eq!(
+            hold_if_fired(&f.hub, &e.id),
+            PauseHold::NotFired,
+            "a delivered message is not held for a later resume"
+        );
         assert_eq!(f.status_of(&e.id), "sent", "and it stays delivered");
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);
@@ -1451,7 +1493,7 @@ mod tests {
             .add_entry(&Lane::main("b"), EntryKind::User, before, &json!({"text": "typed", "status": "queued"}))
             .unwrap();
         f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
-        assert!(!hold_if_fired(&f.hub, &ordinary.id), "an ordinary send is not held");
+        assert_eq!(hold_if_fired(&f.hub, &ordinary.id), PauseHold::NotFired, "an ordinary send is not held");
         assert_eq!(f.status_of(&ordinary.id), "queued", "the helper wrote nothing");
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);
@@ -1468,9 +1510,9 @@ mod tests {
             .unwrap()
             .expect("the fire lands");
         f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
-        assert!(hold_if_fired(&f.hub, &fired.id), "the first guard holds it");
+        assert_eq!(hold_if_fired(&f.hub, &fired.id), PauseHold::Waiting, "the first guard holds it");
         assert_eq!(f.status_of(&e.id), "scheduled");
-        assert!(hold_if_fired(&f.hub, &fired.id), "the second guard leaves the held row alone");
+        assert_eq!(hold_if_fired(&f.hub, &fired.id), PauseHold::Waiting, "the second guard leaves the held row alone");
         let held = f.hub.store.entry(&e.id).unwrap();
         assert_eq!(held.data["status"], "scheduled", "still waiting for the resume: {:?}", held.data);
         assert!(held.data["notBefore"].is_i64());
@@ -1483,26 +1525,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
-    /// A hold never overwrites what someone else wrote. A user's cancel of the fired message is `cancelled` with the
-    /// mark gone, so the guard declines and the message stays cancelled: the pause must not put it back on the clock
-    /// and deliver something the user took back.
+    /// A hold never overwrites what someone else wrote, and never rescues a row the user took back. The real
+    /// take-back of a fired, still-waiting message is `steer::unqueue`: it writes `cancelled` and leaves the outbox
+    /// mark set. The hold's guard refuses that (`!started`), so it writes nothing and answers `NotFired` — the pause
+    /// must not put a message the user withdrew back on the clock and spend on it.
     #[tokio::test]
-    async fn a_hold_does_not_put_a_user_cancelled_message_back_on_the_clock() {
+    async fn a_hold_does_not_put_a_withdrawn_message_back_on_the_clock() {
         let f = Fixture::new();
         let e = f.schedule("taken back", 1);
         let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap())
             .unwrap()
             .expect("the fire lands");
-        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
-        // The user takes it back after the fire, as another device does.
-        let mut cancelled = fired.data.clone();
-        cancelled["status"] = "cancelled".into();
-        if let Some(o) = cancelled.as_object_mut() {
-            o.remove("scheduledFired");
-        }
-        f.hub.set_entry(&e.id, &cancelled).unwrap();
-        assert!(!hold_if_fired(&f.hub, &e.id), "a cancelled row is not the pause's to hold");
-        assert_eq!(f.status_of(&e.id), "cancelled", "it stays taken back");
+        // Exactly what `steer::unqueue` writes: cancelled, mark still set, not removed at the store level here so
+        // the guard is what is under test rather than the `NOT_REMOVED` filter.
+        let mut withdrawn = fired.data.clone();
+        withdrawn["status"] = "cancelled".into();
+        f.hub.set_entry(&e.id, &withdrawn).unwrap();
+        assert_eq!(hold_if_fired(&f.hub, &e.id), PauseHold::NotFired, "a withdrawn message is not the pause's to hold");
+        let row = f.hub.store.entry(&e.id).unwrap();
+        assert_eq!(row.data["status"], "cancelled", "it stays taken back: {:?}", row.data);
+        assert!(row.data["notBefore"].is_null(), "the hold did not put it back on the clock: {:?}", row.data);
         assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
         f.hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&f.dir);

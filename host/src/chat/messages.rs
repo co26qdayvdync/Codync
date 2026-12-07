@@ -73,8 +73,7 @@ pub fn hand_on(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> Result<()> {
     // bot's own queue needs no check: the actor refuses it and holds it the same way.
     // `/side <question>`: answered off to the side, never as a turn the bot's queue has to run.
     if e.data["side"] == true {
-        // `false`: the pause refused it, so it is still the outbox's to hand on after the resume, not `sent`.
-        if !crate::chat::side::handle(hub, cfg, e) && crate::chat::schedule::hold_if_fired(hub, &e.id) {
+        if !crate::chat::side::handle(hub, cfg, e) && settle_refused(hub, cfg, e) {
             return Ok(());
         }
         // A fired aside is handed on here and nowhere else, and no turn of the bot's will ever move its row: it
@@ -87,7 +86,7 @@ pub fn hand_on(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> Result<()> {
         return Ok(());
     }
     if e.data["plan"] == true {
-        if !crate::chat::work::plan::handle_command(hub, cfg, e) && crate::chat::schedule::hold_if_fired(hub, &e.id) {
+        if !crate::chat::work::plan::handle_command(hub, cfg, e) && settle_refused(hub, cfg, e) {
             return Ok(());
         }
         // A fired plan command is queued by the sweep and marked sent here: no turn of the bot's moves its row.
@@ -140,6 +139,34 @@ fn report_skills(hub: &Hub, cfg: &BotConfig, e: &Entry) {
         tracing::warn!(bot = %cfg.id, missing = asked.agent_skills_missing, "the agent's skill files are gone; sent as text");
     }
     crate::analytics::skill_command_sent(hub, asked);
+}
+
+/// What `hand_on` does with a row its aside or plan handler refused, and whether that ends the hand-on.
+///
+/// `true`: the row is dealt with here — held back on its clock for the resume, or cancelled with the pause notice
+/// when the hold could not be written (nothing else would recover it). `false`: it was not a fired delivery, so the
+/// handler's own refusal notice stands and the caller carries on as it would for a typed message.
+fn settle_refused(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
+    match crate::chat::schedule::hold_if_fired(hub, &e.id) {
+        crate::chat::schedule::PauseHold::Waiting => true,
+        crate::chat::schedule::PauseHold::Lost => {
+            cancel_with_pause_notice(hub, cfg, e);
+            true
+        }
+        crate::chat::schedule::PauseHold::NotFired => false,
+    }
+}
+
+/// A fired scheduled delivery the pause could not put back on its clock: it is cancelled here, with the same
+/// notice a message typed into a paused chat gets, because nothing else will reach it.
+fn cancel_with_pause_notice(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
+    crate::chat::schedule::cancel_lost(hub, &e.id);
+    hub.add_entry(
+        &Lane::main(&cfg.id),
+        EntryKind::Notice,
+        hub.store.live_turn(&cfg.id),
+        &serde_json::json!({"text": crate::agent::bot::PAUSED_NOTICE, "style": "info"}),
+    );
 }
 
 /// The fired aside `e` stops waiting: the current queued row is marked `sent`, as a `/side` typed now is. Fields

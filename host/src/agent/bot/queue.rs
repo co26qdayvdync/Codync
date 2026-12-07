@@ -891,9 +891,17 @@ impl Actor {
     /// its clock and the first sweep after the resume delivers it once, instead of being cancelled as if it had
     /// been typed into a paused chat (`chat::schedule::hold_if_fired`).
     fn cancel_paused_message(&mut self, entry_id: &str) {
-        if crate::chat::schedule::hold_if_fired(&self.hub, entry_id) {
+        match crate::chat::schedule::hold_if_fired(&self.hub, entry_id) {
             // Held for the resume: no notice, as a message already waiting in the queue gets none.
-            return;
+            crate::chat::schedule::PauseHold::Waiting => return,
+            // A fired delivery the hold could not save, or anything that was not a fired delivery: the
+            // cancel-and-notice below is the whole job either way.
+            crate::chat::schedule::PauseHold::Lost => {
+                crate::chat::schedule::cancel_lost(&self.hub, entry_id);
+                self.add_between_turns(EntryKind::Notice, &json!({"text": PAUSED_NOTICE, "style": "info"}));
+                return;
+            }
+            crate::chat::schedule::PauseHold::NotFired => {}
         }
         if let Some(mut entry) = self.hub.store.entry(entry_id) {
             entry.data["status"] = "cancelled".into();

@@ -736,7 +736,7 @@ impl Actor {
 const RESUME_PROMPT: &str = "[Codync restarted on this computer and interrupted you mid-turn. You've been resumed with your full conversation intact. Continue exactly where you left off and finish what you were doing. If your previous step already completed an action, do NOT repeat it — just carry on from there.]";
 
 /// Shown in a paused bot's chat when a message of the user's reaches it: nothing runs until it is resumed.
-const PAUSED_NOTICE: &str = "This bot is paused. Resume it to respond.";
+pub(crate) const PAUSED_NOTICE: &str = "This bot is paused. Resume it to respond.";
 /// A turn whose setup outlived the start of a pause: no prompt was written, so it ends as a paused start.
 const PAUSED_BEFORE_PROMPT: &str = "the bot was paused before its turn began";
 
