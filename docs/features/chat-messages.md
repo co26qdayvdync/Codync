@@ -158,11 +158,12 @@ its handler, or after the handler started the answer's job — is caught there, 
 aside. Each holds the fired row through `chat::schedule::hold_if_fired` instead of `cancelled`, so a
 delivery the user deferred is not lost, and a held aside waits silently rather than telling the user to
 ask again. That hold can itself fail to be written, and then the message is cancelled with the pause notice
-rather than kept as a row nothing would recover — the sweep only fires `scheduled` rows, and a `sent` row is
-reached by no pass at all. A `/plan` typed into a paused bot is refused with that notice rather than opening
-a thread that would sit waiting for the resume; a scheduled one is held instead. Recovery holds the same
-way: a fired row found at start for a paused bot goes back on its clock instead of into an actor that would
-cancel it, and one whose hold cannot be written there is cancelled with that notice too.
+rather than left for a pass that may never reach it: the row keeps whatever status it had, and of those the
+sweep only fires `scheduled` rows, a `sent` row is reached by no pass at all, and a `queued` one only by the
+next start. A `/plan` typed into a paused bot is refused with a paused notice rather than opening a thread
+that would sit waiting for the resume; a scheduled one is held instead. Recovery holds the same way: a fired
+row found at start for a paused bot goes back on its clock instead of into an actor that would cancel it, and
+one whose hold cannot be written there is cancelled with that notice too.
 
 The pending tray above the composer shows both kinds as one uniform thing: the live queue (while
 the bot works) then the scheduled by fire time, each row with the clock as its single time control —

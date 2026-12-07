@@ -144,8 +144,8 @@ fn report_skills(hub: &Hub, cfg: &BotConfig, e: &Entry) {
 /// What `hand_on` does with a row its aside or plan handler refused, and whether that ends the hand-on.
 ///
 /// `true`: the row is dealt with here — held back on its clock for the resume, or cancelled with the pause notice
-/// when the hold could not be written (nothing else would recover it). `false`: it was not a fired delivery, so the
-/// handler's own refusal notice stands and the caller carries on as it would for a typed message.
+/// when the hold could not be written, since nothing would then deliver it in this run. `false`: it was not a fired
+/// delivery, so the handler's own refusal notice stands and the caller carries on as it would for a typed message.
 fn settle_refused(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
     match crate::chat::schedule::hold_if_fired(hub, &e.id) {
         crate::chat::schedule::PauseHold::Waiting => true,
@@ -158,7 +158,8 @@ fn settle_refused(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
 }
 
 /// A fired scheduled delivery the pause could not put back on its clock: it is cancelled here, with the same
-/// notice a message typed into a paused chat gets, because nothing else will reach it.
+/// notice a message typed into a paused chat gets, since nothing will deliver it before the next start at the
+/// earliest — and not even then for a row already `sent`.
 fn cancel_with_pause_notice(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
     crate::chat::schedule::cancel_lost(hub, &e.id);
     crate::chat::schedule::pause_notice(hub, cfg);

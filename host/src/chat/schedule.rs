@@ -65,10 +65,9 @@ pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
                 // Held, or the guard declined because the row moved on since the query: either way it is not this
                 // pass's to deliver.
                 Ok(_) => continue,
-                // The hold could not be written. Unlike the request paths, there is no user action to report to
-                // here — this runs at host start, before any chat is on screen — so the row is cancelled with the
-                // pause notice it would get as a typed message, rather than left for a later start that may never
-                // come while the write keeps failing.
+                // The hold could not be written. The notice goes into the transcript, where the user reads it on
+                // reconnect; leaving the row instead would defer it to a later start that may never come while the
+                // write keeps failing.
                 Err(error) => {
                     tracing::warn!(
                         bot = %entry.bot_id,
@@ -194,11 +193,10 @@ pub(crate) enum PauseHold {
     /// keeps whatever it would have done with it.
     NotFired,
     /// It was a fired delivery and the hold could not be written, so the caller must cancel it and tell the user.
-    /// This is reported rather than guessed from the row's status: that read can be stale, since `mark_sent` runs
-    /// on another path and can land between the read and the failed write, turning a `queued` row (which
-    /// `dispatch_pending` would recover at the next start) into a `sent` one (which nothing recovers). Rather than
-    /// answer differently for the two — and be wrong whenever the race runs — every failed hold says so, and the
-    /// message is cancelled aloud instead of maybe arriving after a restart.
+    /// A failed write leaves the row in whatever status it already had, and the two are not equivalent: `queued`
+    /// would be recovered by `dispatch_pending` at the next start, `sent` by nothing at all. Rather than branch on
+    /// a status that only the failed write can distinguish, every failed hold answers the same way and the message
+    /// is cancelled aloud — a delivery retried after a restart would be one the user was told to stop expecting.
     Lost,
 }
 
@@ -241,7 +239,7 @@ pub(crate) fn pause_notice(hub: &Hub, cfg: &BotConfig) {
 }
 
 /// Cancels a fired delivery the pause could not hold, so nothing later reads it as still waiting. The caller says
-/// why in its own notice (a side answer's, a plan's, or the queue's pause notice), so this one writes none.
+/// why in a notice of its own — a side answer's, a plan's, the queue's, or `pause_notice` — so this one writes none.
 pub(crate) fn cancel_lost(hub: &Arc<Hub>, entry_id: &str) {
     if let Err(error) = hub.edit_entry(entry_id, |cur| {
         cur.data["status"] = "cancelled".into();
@@ -1095,6 +1093,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
+    /// A paused bot holds a fired row found at start instead of delivering it. When that hold cannot be written,
+    /// recovery must not leave it in silence: it is cancelled and the notice goes into the transcript for the
+    /// user's next connect. This is the one path that runs before any chat is on screen.
+    #[tokio::test]
+    async fn a_recovered_message_whose_hold_fails_is_cancelled_aloud() {
+        let f = Fixture::new();
+        let e = f.schedule("recovered into a pause", 60_000);
+        let current = f.hub.store.entry(&e.id).unwrap();
+        let mut data = current.data.clone();
+        data["status"] = "queued".into();
+        data["scheduledFired"] = true.into();
+        if let Some(o) = data.as_object_mut() {
+            o.remove("notBefore");
+        }
+        f.hub.store.flip_scheduled(&e.id, Some(2), &data, current.rev).unwrap().expect("the fire lands");
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        {
+            let db = rusqlite::Connection::open(f.dir.join("test.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse_the_hold BEFORE UPDATE ON entries
+                 WHEN json_extract(NEW.data, '$.status') = 'scheduled'
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+            )
+            .unwrap();
+        }
+        dispatch_pending(&f.hub).unwrap();
+        assert_eq!(f.status_of(&e.id), "cancelled", "recovery cancels a row it could not hold");
+        assert!(
+            f.hub.store.entry(&e.id).unwrap().data["scheduledFired"].is_null(),
+            "the cancel drops the outbox mark, so no later start hands it on"
+        );
+        assert!(
+            f.hub
+                .store
+                .history("b", i64::MAX, 50)
+                .unwrap()
+                .iter()
+                .any(|row| row.kind == "notice" && row.data["text"].as_str().is_some_and(|t| t.contains("paused"))),
+            "the user hears why it did not arrive"
+        );
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     /// A `/side` question held for later is answered off to the side when its time comes: it is never queued
     /// behind the bot's running turn and its text never reaches the bot's own session.
     #[tokio::test]
@@ -1504,8 +1547,8 @@ mod tests {
     }
 
     /// The hold's own write can fail. Nothing may then stay silent: the row is cancelled and the chat says the
-    /// message did not go. This drives the real `Lost` arm by making every `UPDATE entries` fail with a trigger on
-    /// the same database, which is the one way to reach that branch without a broken disk.
+    /// message did not go. This drives the real `Lost` arm by failing only the write that would put the row back
+    /// on its clock, on the same database, so no broken disk is needed.
     #[tokio::test]
     async fn a_hold_that_cannot_be_written_is_cancelled_aloud() {
         let f = Fixture::new();
@@ -1536,6 +1579,12 @@ mod tests {
         }
         // The row the hold could not save is cancelled, and the chat says so rather than leaving it in silence.
         assert_eq!(f.status_of(&e.id), "cancelled", "a failed hold cancels the row");
+        // The outbox mark goes with it: only `cancel_lost` removes it, so this is what tells the `Lost` arm apart
+        // from the ordinary fall-through, which leaves the mark on a row it cancels.
+        assert!(
+            f.hub.store.entry(&e.id).unwrap().data["scheduledFired"].is_null(),
+            "the cancel drops the outbox mark, so nothing reads the row as still waiting"
+        );
         assert!(
             f.hub
                 .store
