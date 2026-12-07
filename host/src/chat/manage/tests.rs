@@ -177,8 +177,8 @@ async fn a_model_change_cards_and_records_the_settings_it_clears() {
 }
 
 /// #395: a manager sets a bot's model settings (effort…) the way it sets its model; a card shows them. Checking a
-/// value against the agent's model list (`acp::models::check_options`) starts the agent, so the calls here set them empty
-/// and the model they'd be checked against is picked by `model_after`.
+/// value against the agent's model list (`acp::models::check_options`) starts the agent, so the calls here set them empty;
+/// `a_model_change_checks_the_options_the_patch_will_leave` covers which effective settings that check receives.
 #[tokio::test]
 async fn a_manager_sets_a_bots_reasoning_effort() {
     let dir = std::env::temp_dir().join(format!("codync-manage-{}", uuid::Uuid::new_v4()));
