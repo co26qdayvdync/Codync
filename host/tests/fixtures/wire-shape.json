@@ -352,6 +352,7 @@
     "hello.device": "string",
     "hello.held": "array",
     "hello.home": "string",
+    "hello.hopReview": "bool",
     "hello.hostId": "string",
     "hello.icons": "object",
     "hello.iconsRevision": "number",

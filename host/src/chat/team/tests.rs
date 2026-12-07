@@ -603,9 +603,110 @@ async fn a_user_pause_does_not_consume_the_continue_button() {
     f.shutdown().await;
 }
 
+/// Fix C end to end: the destination `review_or_refuse` stores on the review is the same one `claim_approved_send`
+/// compares, so an approval opened at the 8-hop refusal is actually spendable. A mismatch between the open and claim
+/// sites (the old bare `address.to_string()` against the new `network:address`) would leave every approval as
+/// `OtherLetter` and the chain closed as approved.
+#[tokio::test]
+async fn an_approval_opened_at_the_refusal_is_spendable_at_the_send() {
+    let f = Fixture::new();
+    // `a` is this computer's lead and is reachable; `w` is the blocked bot whose chain hit 8 hops.
+    let lead = f.hub.store.bot("a").unwrap().unwrap().config;
+    f.hub.store.save_bot(&BotConfig { lead: true, ..lead }).unwrap();
+    let _lead = f.hub.attach_bot_for_test("a");
+    let blocked: BotConfig = serde_json::from_value(json!({"id": "w", "name": "w", "backend": "claude"})).unwrap();
+    f.hub.store.save_bot(&blocked).unwrap();
+    f.hub.set_hop_review(true).unwrap();
+    f.hub.team.start_turn("w", Turn::Chat(8));
+
+    // The refusal path stores the review: the same `destination_of` shape a claim uses.
+    let destination = remote::destination_of(&crate::network::Target {
+        network: "home".into(),
+        address: codync_network::Address { agent: "ada".into(), computer: "desk".into() },
+    });
+    // The refusal is reported as an error, once the review is open and the lead was told: that is its success path.
+    let refused = review_or_refuse(&f.hub, &blocked, "w", "Ada on desk", "the refused letter", 8, &destination)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("the most one can have"), "{refused}");
+
+    let refusal = f.hub.team.refusal_for("w").expect("the refusal opened a review");
+    f.hub.team.approve(refusal).unwrap();
+
+    // Same letter, same ticket: the approval is spent. A bare address (the old format, which the open site used to
+    // store) is a different letter, so a mismatch between the two sites would fail here.
+    assert_eq!(
+        f.hub.team.claim_approved_send("w", "w", None, "ada@desk", "the refused letter").unwrap(),
+        requests::Claimed::OtherLetter,
+        "a bare address no longer names the refused letter"
+    );
+    assert_eq!(
+        f.hub.team.claim_approved_send("w", "w", None, &destination, "the refused letter").unwrap(),
+        requests::Claimed::Ready(refusal),
+        "the destination the refusal stored is the one the send compares"
+    );
+    f.shutdown().await;
+}
+
 #[path = "quota_tests.rs"]
 mod quotas;
 
+/// Fix A at the hub: an approval wake still queued when the actor stops is rolled back — it spends that refusal's
+/// permit and opens its review again. The chain can be approved once more instead of sitting closed as `approved`
+/// with no permit to spend, which every hop-review tool refuses. The wake goes to the review's own owner, as it does
+/// in the real flow (`wake` in `chat/team.rs`), so an actor/review mix-up would fail here.
+#[tokio::test]
+async fn a_stopped_actor_with_an_unstarted_approval_wake_opens_its_review_again() {
+    let f = Fixture::new();
+    let lead = f.hub.store.bot("a").unwrap().unwrap().config;
+    f.hub.store.save_bot(&BotConfig { lead: true, ..lead }).unwrap();
+    f.hub.set_hop_review(true).unwrap();
+
+    // The lead is mid-turn on the user's own work, so the approval wake it would take waits in its queue.
+    f.send_to("a", "BLOCK user work").await;
+    f.until(|| f.prompts_of("a").len() == 1).await;
+    let refusal = f.hub.team.open_review("a", 8, "the refused letter", "to").unwrap();
+    f.hub.team.approve(refusal).unwrap();
+    assert!(f.hub.team.explain("a", refusal, "why").is_err(), "an approved review takes nothing more");
+
+    f.hub
+        .send_cmd("a", Cmd::RemoteReview { text: "approved".into(), refusal_id: refusal, hops: 8, control: false })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.hub.send_cmd("a", Cmd::Stop).unwrap();
+    f.until(|| f.idle("a")).await;
+
+    assert_eq!(f.hub.team.take_permit("a"), None, "the permit went with the wake");
+    assert!(f.hub.team.explain("a", refusal, "why").is_ok(), "and the lead can open the chain again");
+    f.shutdown().await;
+}
+
+/// Fix A: a host shutdown drops the actor with that wake still queued, so the same rollback must happen on `Shutdown`,
+/// not only on the user's Stop.
+#[tokio::test]
+async fn a_shutdown_with_an_unstarted_approval_wake_opens_its_review_again() {
+    let f = Fixture::new();
+    let lead = f.hub.store.bot("a").unwrap().unwrap().config;
+    f.hub.store.save_bot(&BotConfig { lead: true, ..lead }).unwrap();
+    f.hub.set_hop_review(true).unwrap();
+
+    f.send_to("a", "BLOCK user work").await;
+    f.until(|| f.prompts_of("a").len() == 1).await;
+    let refusal = f.hub.team.open_review("a", 8, "the refused letter", "to").unwrap();
+    f.hub.team.approve(refusal).unwrap();
+
+    f.hub
+        .send_cmd("a", Cmd::RemoteReview { text: "approved".into(), refusal_id: refusal, hops: 8, control: false })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.hub.send_cmd("a", Cmd::Shutdown).unwrap();
+    // The actor ends with the wake still queued; the rollback is what `wait` sees once the permit is gone.
+    f.until(|| f.hub.team.current_permit("a").is_err()).await;
+
+    assert_eq!(f.hub.team.take_permit("a"), None, "the permit went with the actor");
+    assert!(f.hub.team.explain("a", refusal, "why").is_ok(), "and the review is open again");
+    f.shutdown().await;
+}
 #[tokio::test]
 async fn shutdown_discards_accepted_mailbox_messages_and_finishes_notices() {
     let f = Fixture::new();
@@ -916,7 +1017,7 @@ fn restart_marks_remote_requests_interrupted_and_leaves_local_ones_to_settle() {
 
 #[test]
 fn the_team_tools_are_never_deferred_behind_tool_search() {
-    for tool in tools().as_array().expect("tools() is a list") {
+    for tool in tools_for(true).as_array().expect("tools_for(true) is a list") {
         assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true, "{} is always loaded", tool["name"]);
     }
 }
@@ -999,6 +1100,115 @@ fn a_chain_has_no_hop_limit_and_pauses_near_the_usage_limit() {
     let hops: Vec<_> =
         sent.iter().filter(|e| e["event"] == "bot_message_sent").map(|e| e["properties"]["hops"].clone()).collect();
     assert_eq!(hops, [json!(41), json!(1), json!(2)]);
+}
+
+/// An approved outbound retry still runs the usage brake on the real hop count. A tripped brake spends the permit
+/// and does not leave the sender at hop 0.
+#[test]
+fn a_tripped_brake_spends_an_outbound_permit_and_leaves_the_hop_count() {
+    let lead: BotConfig = serde_json::from_value(
+        json!({"id": "b", "name": "b", "backend": "claude", "pauseNearLimit": true, "lead": true}),
+    )
+    .unwrap();
+    analytics::tests::queued(|hub| {
+        hub.store.save_bot(&lead).unwrap();
+        hub.team.start_turn("b", Turn::Chat(8));
+        let refusal = hub.team.open_review("b", 8, "the request", "to").unwrap();
+        assert_eq!(hub.team.approve(refusal).unwrap(), 8);
+        hub.claude_usage_for_test(95.0);
+        let paused = limit::brake(hub, "b", "b", limit::Via::Message, std::iter::once(&lead)).unwrap_err();
+        assert!(paused.contains("near its usage limit"), "{paused}");
+        hub.team.roll_back_unstarted(refusal, false);
+        assert_eq!(hub.team.take_permit("b"), None, "the permit was spent, not kept as a hop-0 carry");
+        assert_eq!(hub.team.chain_hops("b"), Some(8));
+        assert!(
+            hub.team.explain("b", refusal, "why").is_ok(),
+            "the review opens again, so the lead can approve once more"
+        );
+    });
+}
+
+/// A same-computer send is not a hop lift. Hop review on, and even an already approved outbound
+/// permit, still leaves the local chain on its real hop count.
+#[test]
+fn a_local_send_past_eight_hops_is_not_a_hop_lift() {
+    let lead: BotConfig =
+        serde_json::from_value(json!({"id": "b", "name": "b", "backend": "claude", "lead": true})).unwrap();
+    analytics::tests::queued(|hub| {
+        hub.store.save_bot(&lead).unwrap();
+        hub.set_hop_review(true).unwrap();
+        hub.team.start_turn("b", Turn::Chat(8));
+        assert_eq!(reserve(hub, &lead, "b", None).unwrap(), 9, "the local hop is the real next count");
+        assert!(!hub.team.any_review_open(), "a local send opens no hop review");
+        assert_eq!(hub.team.chain_hops("b"), Some(8));
+        let refusal = hub.team.open_review("b", 8, "the request", "to").unwrap();
+        assert_eq!(hub.team.approve(refusal).unwrap(), 8);
+        assert!(!hub.team.any_review_open(), "approval closes the review");
+        assert_eq!(reserve(hub, &lead, "b", None).unwrap(), 9, "a stored permit does not stamp hop 1");
+        assert_eq!(hub.team.chain_hops("b"), Some(8), "the sender's count is not reset");
+        assert_eq!(hub.team.take_permit("b"), Some(refusal), "a local send does not spend the outbound permit");
+    });
+}
+
+/// A lead's notice is answered in its own chat, not by a request's reply: it reads as a review, and a notice whose
+/// review closed while it waited is not started at all.
+#[test]
+fn a_lead_notice_reads_as_a_review_and_stops_when_its_review_closed() {
+    let lift = Back::Lift(LiftRoll { actor: "a".into(), refusal: 7, kind: LiftKind::Notice });
+    assert_eq!(completed_detail(&lift, "b", ""), "Reviewed.", "a notice the tools answered says so");
+    assert_eq!(
+        completed_detail(&lift, "b", "approved it"),
+        "Reviewed. The lead wrote:\napproved it",
+        "the lead's own words, not 'Reply from b' in b's own chat"
+    );
+    assert_eq!(
+        completed_detail(&Back::Local { sender: "a".into() }, "b", "done"),
+        "Reply from b:\ndone",
+        "an ordinary request still reads as a reply"
+    );
+    let lead: BotConfig =
+        serde_json::from_value(json!({"id": "b", "name": "b", "backend": "claude", "lead": true})).unwrap();
+    analytics::tests::queued(|hub| {
+        hub.store.save_bot(&lead).unwrap();
+        let refusal = hub.team.open_review("a", 8, "the request", "to").unwrap();
+        assert!(hub.team.refusal_open(refusal), "a queued notice's review must still be the one to act on");
+        hub.team.deny(refusal).unwrap();
+        assert!(!hub.team.refusal_open(refusal), "a denied review takes no more queued notices");
+    });
+}
+
+/// The core of this branch's merge resolution, end to end: with the review on, a refused outbound send wakes the
+/// lead in the lead's own chat, as a turn with the notice's prompt (not a box task, and not `request_prompt`).
+#[tokio::test]
+async fn a_refused_send_runs_the_leads_notice_as_its_own_chat_turn() {
+    let f = Fixture::new();
+    let lead = f.hub.store.bot("a").unwrap().unwrap().config;
+    f.hub.store.save_bot(&BotConfig { lead: true, ..lead }).unwrap();
+    let blocked: BotConfig = serde_json::from_value(json!({"id": "w", "name": "w", "backend": "claude"})).unwrap();
+    f.hub.store.save_bot(&blocked).unwrap();
+    f.hub.set_hop_review(true).unwrap();
+    f.hub.team.start_turn("w", Turn::Chat(8));
+
+    let destination = remote::destination_of(&crate::network::Target {
+        network: "home".into(),
+        address: codync_network::Address { agent: "ada".into(), computer: "desk".into() },
+    });
+    // The refusal is its success path: it reports an error, with the review open and the lead told.
+    review_or_refuse(&f.hub, &blocked, "w", "Ada on desk", "the refused letter", 8, &destination).unwrap_err();
+
+    // The notice ran as the lead's own turn: its prompt is the notice's, in the lead's chat, not `request_prompt`.
+    // A merge that sent it to the box instead would show the request prompt (or no turn in the lead's chat at all).
+    f.until(|| f.prompts_of("a").len() == 1).await;
+    let woke = &f.prompts_of("a")[0];
+    assert!(woke.contains("An outbound chain stopped at 8 network hops"), "{woke}");
+    assert!(woke.contains("Use only the hop-review tools"), "{woke}");
+    assert!(!woke.contains("It is a bot request, not a new user instruction"), "not a box task: {woke}");
+    f.until(|| f.idle("a")).await;
+    // The lead did not act, so the review stays open for it, and the blocked bot was never woken as a new turn.
+    let refusal = f.hub.team.refusal_for("w").expect("the review is still open for the lead");
+    assert!(f.hub.team.refusal_open(refusal), "an unanswered notice leaves its review open");
+    assert!(f.hub.team.chain_hops("w") == Some(8), "a refusal does not reset the chain's count");
+    f.shutdown().await;
 }
 
 /// The brake is off unless the user turns it on: past 90% (or any percent), a chain of bots that have it off goes on.

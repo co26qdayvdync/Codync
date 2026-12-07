@@ -169,8 +169,10 @@ pub fn spawn(hub: Arc<Hub>, base: BotConfig, startup: (bool, Vec<String>)) -> Bo
         steers_in_flight: HashMap::new(),
         held_done: None,
         joined_failure: None,
+        active_request: None,
         task_source: crate::chat::work::Source::Bot,
         reply_hops: None,
+        review_refusal: None,
         host_turn: None,
         reports: Vec::new(),
         prompt_call: None,
@@ -399,11 +401,17 @@ struct Actor {
     steers_in_flight: HashMap<String, steer::InFlight>,
     /// How the running turn ended, while the agent still owes an answer to a steer (`turn_ended`).
     held_done: Option<Done>,
+    /// A lead's hop-review notice running as this chat's own turn (`BotRequest::hop_notice`), which it owns until the
+    /// turn ends or the actor does.
+    active_request: Option<crate::chat::team::BotRequest>,
     /// A thread's running turn works a task that came from here (`chat::work`): a routine's run and another bot's
     /// request keep their own rules. Anything else: the bot's own.
     task_source: crate::chat::work::Source,
     /// During a turn that takes bot replies: the hops of their chain (see `chat::team::BotReply`).
     reply_hops: Option<u8>,
+    /// The hop review this turn woke for, when the host started it (`HostTurn::RemoteReview`), and whether it was a
+    /// clarification wake. A turn that never starts gives back what that wake took (`roll_back_unstarted`).
+    review_refusal: Option<(u64, bool)>,
     /// The running turn is one the host started, with no message of the user's (`Cmd::Prompt`, `Cmd::FollowUp`).
     host_turn: Option<HostTurn>,
     /// The reports the running turn answers (`HostTurn::TaskReport`), kept until it ends (`end_host_turn`).
@@ -636,6 +644,7 @@ impl Actor {
         self.leave_running().await;
         self.files.cancel();
         self.hub.end_turn(&self.cfg.id);
+        self.complete_request(Err(anyhow!("recipient shut down")), true);
         self.complete_group(Err(anyhow!("bot shut down")));
         // Its cards may sit in another chat (a group's, a thread's parent's), which outlives it.
         self.expire_perms();

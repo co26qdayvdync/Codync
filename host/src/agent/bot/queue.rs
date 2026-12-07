@@ -37,6 +37,28 @@ impl Actor {
             }
             Cmd::TaskAnswer { prompt, hops } => self.enqueue(Queued::TaskAnswer { prompt, hops }, done_tx).await,
             Cmd::Send { lane, entry_id, mut text, arrived_epoch, arrived_blocked } => {
+                // `Hub::delete_bot` sends `Shutdown` behind a message already in this channel. Handled, it would start a
+                // turn for a bot whose row is gone. The row is the authority, and the chat went with the bot.
+                //
+                // Only a row that is known to be gone drops the message. A read that failed is not a delete: the
+                // message was accepted for a live bot, and dropping it because the store errored once would lose it,
+                // so it runs instead.
+                match self.hub.store.bot(&self.cfg.id) {
+                    Ok(Some(row)) if !row.deleted => {}
+                    Ok(_) => {
+                        tracing::debug!(bot = %self.cfg.id, entry_id, "dropped a message for a deleted bot");
+                        // The actor goes on: its `Shutdown` is waiting behind this message.
+                        return true;
+                    }
+                    // The debug event is this host's only counter: it has no metrics subsystem, so these fields are
+                    // what one would need (`error` included).
+                    Err(error) => tracing::debug!(
+                        bot = %self.cfg.id,
+                        entry_id,
+                        error = format!("{error:#}"),
+                        "couldn't read the bot row; the message runs"
+                    ),
+                }
                 // Arrival is the snapshot from `hand_on`, not `paused()` now. A resume does not move the
                 // epoch, so an equal epoch is not proof the message arrived afterwards: `arrived_blocked`
                 // is that fact. A message that arrived while admission was open is held when this actor
@@ -108,6 +130,11 @@ impl Actor {
                 tracing::warn!(bot = %self.cfg.id, "a bot request reached a thread or a group");
                 drop(request);
             }
+            // A lead's hop-review notice is not work for the box: the lead answers it in this chat, with the
+            // hop-review tools, and dropping it before it starts rolls its review part back.
+            Cmd::BotRequest(request) if request.hop_notice() => {
+                self.enqueue(Queued::BotRequest(request), done_tx).await;
+            }
             // A task in its box, so the chat stays free.
             Cmd::BotRequest(request) => {
                 // The epoch check above has passed. Pause cleanup can run before the box insert.
@@ -116,6 +143,9 @@ impl Actor {
             }
             Cmd::BotReply(reply) => self.enqueue(Queued::BotReply(reply), done_tx).await,
             Cmd::Prompt { text, call } => self.enqueue(Queued::Prompt { text, call }, done_tx).await,
+            Cmd::RemoteReview { text, refusal_id, hops, control } => {
+                self.enqueue(Queued::RemoteReview { text, refusal_id, hops, control }, done_tx).await;
+            }
             Cmd::SendToUser { text, quote, reply } => {
                 let _ = reply.send(self.send_to_user(text, quote));
             }
@@ -333,7 +363,22 @@ impl Actor {
                 // A pause is not this command's: it stops the running turn (nothing more is spent), cancels every
                 // run of its routines and closes what waits on it, but it arrives as `Cmd::Paused`.
             }
-            Cmd::Shutdown => return false,
+            Cmd::Shutdown => {
+                // The actor ends here and its queue goes with it, so no queued work is replayed. A hop-review wake it
+                // never heard is rolled back first: an approval its permit, a clarification the lead's next ask.
+                let wakes: Vec<(u64, bool)> = self
+                    .queue
+                    .iter()
+                    .filter_map(|q| match &q.item {
+                        Queued::RemoteReview { refusal_id, control, .. } => Some((*refusal_id, *control)),
+                        _ => None,
+                    })
+                    .collect();
+                for (refusal, control) in wakes {
+                    self.hub.team.roll_back_unstarted(refusal, control);
+                }
+                return false;
+            }
         }
         true
     }
@@ -342,6 +387,47 @@ impl Actor {
     pub(super) fn queued(&self, item: Queued) -> Admitted {
         let epoch = self.hub.pause.epoch(self.cfg.owner());
         Admitted { item, epoch }
+    }
+
+    /// Rolls back and drops every turn this actor never started, for `Stop`. A queued hop-review wake is rolled back
+    /// the same way here as on the shutdown path (`on_cmd`'s `Shutdown` arm).
+    fn drain_queue(&mut self) {
+        for admitted in std::mem::take(&mut self.queue) {
+            let epoch = admitted.epoch;
+            match admitted.item {
+                Queued::WorkflowStep(step) => {
+                    self.hub.workflows.finish(&self.hub, &step, None, None, true);
+                }
+                // A task's report, and a thread's answer to the bot's question, are news the user still wants.
+                Queued::TaskReport(report) => {
+                    self.queue.push_back(Admitted { item: Queued::TaskReport(report), epoch });
+                }
+                Queued::TaskAnswer { prompt, hops } => {
+                    self.queue.push_back(Admitted { item: Queued::TaskAnswer { prompt, hops }, epoch });
+                }
+                // Its notice keeps the outcome; a host restart doesn't bring back what the user stopped.
+                Queued::BotReply(reply) => crate::chat::team::relayed(&self.hub, std::slice::from_ref(&reply), &[]),
+                // A clarification that never started can be asked again. An approval wake that never
+                // started drops only that refusal's unspent permit, and opens its review again.
+                Queued::RemoteReview { refusal_id, control, .. } => {
+                    if control {
+                        self.hub.team.abort_unsent_ask(refusal_id);
+                    } else {
+                        self.hub.team.revoke_matching_permit(refusal_id);
+                    }
+                }
+                Queued::User { entry_id, .. } => {
+                    if let Some(mut e) = self.hub.store.entry(&entry_id) {
+                        e.data["status"] = "cancelled".into();
+                        self.hub.set_entry(&entry_id, &e.data);
+                        work::reply::withdrawn(&self.hub, &self.cfg, &e.data);
+                    }
+                }
+                // A lead's hop-review notice: its lifetime rolls the review part back, as a wake's does.
+                Queued::BotRequest(request) => drop(request),
+                _ => {}
+            }
+        }
     }
 
     /// Queues `item`, and starts it right away when the bot is free.
@@ -370,31 +456,7 @@ impl Actor {
         }
         // Queued messages are dropped too: Stop means "stop everything". A group turn isn't here: it is queued on
         // its group chat's actor (`chat::group::chats`), so this member's Stop doesn't drop it.
-        for admitted in std::mem::take(&mut self.queue) {
-            let epoch = admitted.epoch;
-            match admitted.item {
-                Queued::WorkflowStep(step) => {
-                    self.hub.workflows.finish(&self.hub, &step, None, None, true);
-                }
-                // A task's report, and a thread's answer to the bot's question, are news the user still wants.
-                Queued::TaskReport(report) => {
-                    self.queue.push_back(Admitted { item: Queued::TaskReport(report), epoch });
-                }
-                Queued::TaskAnswer { prompt, hops } => {
-                    self.queue.push_back(Admitted { item: Queued::TaskAnswer { prompt, hops }, epoch });
-                }
-                // Its notice keeps the outcome; a host restart doesn't bring back what the user stopped.
-                Queued::BotReply(reply) => crate::chat::team::relayed(&self.hub, std::slice::from_ref(&reply), &[]),
-                Queued::User { entry_id, .. } => {
-                    if let Some(mut e) = self.hub.store.entry(&entry_id) {
-                        e.data["status"] = "cancelled".into();
-                        self.hub.set_entry(&entry_id, &e.data);
-                        work::reply::withdrawn(&self.hub, &self.cfg, &e.data);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.drain_queue();
         self.cancel_turn().await;
         // A thread whose task waited for a sign-in has no turn to cancel: it no longer needs the user, and its box is
         // looked over again (its task stopped or gave way, so the thread ends).
@@ -514,6 +576,37 @@ impl Actor {
                     }
                     continue;
                 }
+                Some(Queued::BotRequest(_)) => {
+                    // A lead's hop-review notice: an ordinary turn in this chat, under the lead's own rules, so the
+                    // hop-review tools and its chat are there for it. It holds the request's lifetime until the turn
+                    // ends, so a turn that never starts rolls its review part back (`MessageLifetime` drop).
+                    let Some(Admitted { item: Queued::BotRequest(request), epoch }) = self.queue.pop_front() else {
+                        unreachable!("front is a hop-review notice")
+                    };
+                    // The review closed while this notice waited (the user wrote, or another notice was answered):
+                    // nothing here is this turn's to do, and dropping it rolls back only its own unstarted part.
+                    if let Some(refusal) = request.refusal()
+                        && !self.hub.team.refusal_open(refusal)
+                    {
+                        drop(request);
+                        continue;
+                    }
+                    self.hub.ceilings.set(&self.cfg.id, request.access());
+                    self.active_request = Some(request);
+                    let prompt = self.active_request.as_ref().map(|r| r.prompt.clone()).unwrap_or_default();
+                    let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx, epoch).await;
+                    match result {
+                        // The agent has the prompt: its notices say so, and `started` is what a rollback of the
+                        // review part is held back by (`MessageLifetime::drop`).
+                        Ok(()) => {
+                            if let Some(request) = self.active_request.as_mut() {
+                                request.mark_started();
+                            }
+                        }
+                        Err(e) => self.start_error(e, done_tx).await,
+                    }
+                    continue;
+                }
                 Some(Queued::BotReply(_)) => {
                     // Replies that came in while the bot worked are one turn, as the user's messages are, those a
                     // network rule holds to the same level: a turn that can't start under a ceiling takes no other
@@ -532,6 +625,8 @@ impl Actor {
                     let access = replies.first().map_or(Access::Allow, crate::chat::team::BotReply::access);
                     self.hub.ceilings.set(&self.cfg.id, access);
                     self.reply_hops = replies.iter().map(crate::chat::team::BotReply::hops).max();
+                    // A reply keeps the hops it arrived with. It does not spend an outbound hop-review permit
+                    // and it does not restart this chain at hop 0.
                     let prompt = crate::chat::team::reply_prompt(&replies, access);
                     let result = self.start_turn(main.clone(), &[], &prompt, false, done_tx, epoch).await;
                     let started = result.is_ok();
@@ -602,6 +697,37 @@ impl Actor {
                     self.host_turn = Some(HostTurn::Opening);
                     self.prompt_call = call;
                     if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx, epoch).await {
+                        self.start_error(e, done_tx).await;
+                    }
+                    continue;
+                }
+                Some(Queued::RemoteReview { .. }) => {
+                    let Some(Admitted { item: Queued::RemoteReview { text, refusal_id, hops, control }, epoch }) =
+                        self.queue.pop_front()
+                    else {
+                        unreachable!("front is a hop-review wake")
+                    };
+                    if !self.hub.team.refusal_open(refusal_id) {
+                        // The chain went on (the user wrote, or the review was denied): this wake is stale, and
+                        // denying or forgetting already took back any permit, so nothing here is this turn's to roll
+                        // back.
+                        continue;
+                    }
+                    if control {
+                        self.hub.team.control(&self.cfg.id, true);
+                    }
+                    // The chain's real hop count. Not zero: hop 0 would skip the usage brake.
+                    self.reply_hops = Some(hops);
+                    // Only an approval wake holds a permit to roll back; a clarification wake says so itself.
+                    self.review_refusal = Some((refusal_id, control));
+                    self.host_turn = Some(HostTurn::RemoteReview);
+                    if let Err(e) = self.start_turn(main.clone(), &[], &text, false, done_tx, epoch).await {
+                        // The wake never reached its bot: give back exactly what it took, once. Requeueing would
+                        // retry a start that just failed in the same loop.
+                        self.review_refusal = None;
+                        self.reply_hops = None;
+                        self.host_turn = None;
+                        self.hub.team.roll_back_unstarted(refusal_id, control);
                         self.start_error(e, done_tx).await;
                     }
                     continue;
@@ -681,10 +807,34 @@ impl Actor {
             }
             let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
             let text = batch.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+            // The row check `Cmd::Send` makes, for a message it accepted while the bot was live: that message waits
+            // behind the running turn, and `Hub::delete_bot` sends `Shutdown` behind it, so if the turn's done event
+            // wins the actor's `select!` this batch would start for a bot whose row is gone. The row is the authority.
+            //
+            // Only a row that is known to be gone drops the batch. A read that failed is not a delete: dropping a live
+            // bot's queued message because the store errored once would lose it, so the batch runs instead.
+            match self.hub.store.bot(&self.cfg.id) {
+                Ok(Some(row)) if !row.deleted => {}
+                Ok(_) => {
+                    // Dropped with no trace, asymmetric with `stop` (queue.rs:222), which marks the same entries
+                    // `cancelled` so their reader sees why they never ran.
+                    tracing::debug!(bot = %self.cfg.id, messages = batch.len(), "dropped queued messages for a deleted bot");
+                    continue;
+                }
+                // The debug event is this host's only counter: it has no metrics subsystem, so these fields are what
+                // one would need (`error` included).
+                Err(error) => tracing::debug!(
+                    bot = %self.cfg.id,
+                    messages = batch.len(),
+                    error = format!("{error:#}"),
+                    "couldn't read the bot row; the queued batch runs"
+                ),
+            }
             // A handoff waiting in the chat starts a new conversation with this message, as does one already taken
             // for a turn that couldn't start.
             if lane == main {
                 self.handoff = self.take_handoff().or_else(|| self.handoff.take());
+                self.hub.team.user_message_started(&self.cfg.id);
             }
             // The generation stored at enqueue is the one from before a pause, and admission would reject it
             // after resume. This start is the actor deciding to run the message now, so it reads the generation
@@ -820,6 +970,7 @@ impl Actor {
         if self.turn.is_some() {
             self.report_turn(false, Some(e), "start_failed");
         }
+        self.complete_request(Err(crate::chat::team::no_reply::not_started(format_args!("{e:#}"))), false);
         self.complete_group(Err(anyhow!("couldn't start: {e:#}")));
         if !self.invite_sign_in(e) {
             // `{:#}` keeps the reason ("starting `npx …`: EACCES"), not just "agent process exited".
@@ -831,6 +982,11 @@ impl Actor {
         self.relay.carried = None;
         self.turn = None;
         self.reply_hops = None;
+        // A hop-review wake that never reached its bot gives back what it took: an approval its permit, a
+        // clarification the lead's next ask. A turn that did start keeps its permit for the send it is about to make.
+        if let Some((refusal, control)) = self.review_refusal.take() {
+            self.hub.team.roll_back_unstarted(refusal, control);
+        }
         self.end_host_turn(false);
         memory::turns::drop_turn(&self.cfg.id);
         self.set_inflight(false);
@@ -844,7 +1000,11 @@ impl Actor {
             r.session = None;
         });
         self.wait_for_sign_in(goes_on.as_ref());
+        let was_control = self.hub.team.in_control(&self.cfg.id);
         self.hub.end_turn(&self.cfg.id);
+        if was_control {
+            self.hub.team.abandon_open_ask(&self.cfg.id);
+        }
     }
 
     /// The host-started turn is over; what it was, for the turn's end to act on. `answered`: the agent ended it
@@ -854,7 +1014,7 @@ impl Actor {
         match ended {
             Some(HostTurn::FollowUp) => self.hub.routines.end_follow_up(&self.cfg.id),
             Some(HostTurn::TaskReport) => self.reports_over(answered),
-            Some(HostTurn::Opening | HostTurn::Watchdog | HostTurn::TaskAnswer) | None => {}
+            Some(HostTurn::Opening | HostTurn::Watchdog | HostTurn::RemoteReview | HostTurn::TaskAnswer) | None => {}
         }
         ended
     }
@@ -886,6 +1046,12 @@ impl Actor {
         } else {
             work::turn_over(&self.hub, &self.cfg.id, matches!(outcome, Outcome::Stopped));
             false
+        }
+    }
+
+    pub(super) fn complete_request(&mut self, result: Result<String>, cancelled: bool) {
+        if let Some(request) = self.active_request.take() {
+            request.complete(result, cancelled);
         }
     }
 
@@ -929,6 +1095,7 @@ impl Actor {
     pub(super) fn resumes(&self) -> bool {
         !self.hub.ceilings.holds(&self.cfg.id)
             && self.active_group.is_none()
+            && self.active_request.is_none()
             && self.host_turn.is_none_or(HostTurn::resumed)
             && self.active_workflow.is_none()
     }
