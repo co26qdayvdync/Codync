@@ -874,6 +874,8 @@ async fn a_group_cannot_be_created_paused() {
     assert!(
         !snapshot["bots"].as_array().is_some_and(|bots| bots.iter().any(|b| b["kind"] == "group")),
         "a refused group was saved: {snapshot}"
+    );
+}
 
 /// A pause that lands after a scheduled message fired, while its turn is being set up, is a second cancel path:
 /// `start_turn` has already stamped the row `sent`, and `start_paused` walks the turn's entries. The delivery is
