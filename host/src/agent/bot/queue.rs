@@ -894,13 +894,14 @@ impl Actor {
         match crate::chat::schedule::hold_if_fired(&self.hub, entry_id) {
             // Held for the resume: no notice, as a message already waiting in the queue gets none.
             crate::chat::schedule::PauseHold::Waiting => return,
-            // A fired delivery the hold could not save, or anything that was not a fired delivery: the
-            // cancel-and-notice below is the whole job either way.
+            // A fired delivery the hold could not save. Its cancel also drops the outbox mark, which the
+            // shared path below does not, and its notice is the same one that path writes.
             crate::chat::schedule::PauseHold::Lost => {
                 crate::chat::schedule::cancel_lost(&self.hub, entry_id);
                 self.add_between_turns(EntryKind::Notice, &json!({"text": PAUSED_NOTICE, "style": "info"}));
                 return;
             }
+            // Not a fired delivery: the ordinary cancel-and-notice below is the whole job.
             crate::chat::schedule::PauseHold::NotFired => {}
         }
         if let Some(mut entry) = self.hub.store.entry(entry_id) {

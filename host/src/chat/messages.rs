@@ -161,12 +161,7 @@ fn settle_refused(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> bool {
 /// notice a message typed into a paused chat gets, because nothing else will reach it.
 fn cancel_with_pause_notice(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) {
     crate::chat::schedule::cancel_lost(hub, &e.id);
-    hub.add_entry(
-        &Lane::main(&cfg.id),
-        EntryKind::Notice,
-        hub.store.live_turn(&cfg.id),
-        &serde_json::json!({"text": crate::agent::bot::PAUSED_NOTICE, "style": "info"}),
-    );
+    crate::chat::schedule::pause_notice(hub, cfg);
 }
 
 /// The fired aside `e` stops waiting: the current queued row is marked `sent`, as a `/side` typed now is. Fields

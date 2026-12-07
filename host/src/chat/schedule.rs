@@ -62,16 +62,23 @@ pub fn dispatch_pending(hub: &Arc<Hub>) -> anyhow::Result<()> {
         }
         if paused(hub, &row.config) {
             match hold_again(hub, &entry) {
-                // Declined because the row moved on since the query: it is no longer waiting on this pause.
+                // Held, or the guard declined because the row moved on since the query: either way it is not this
+                // pass's to deliver.
                 Ok(_) => continue,
+                // The hold could not be written. Unlike the request paths, there is no user action to report to
+                // here — this runs at host start, before any chat is on screen — so the row is cancelled with the
+                // pause notice it would get as a typed message, rather than left for a later start that may never
+                // come while the write keeps failing.
                 Err(error) => {
                     tracing::warn!(
                         bot = %entry.bot_id,
                         entry = %entry.id,
                         error = format!("{error:#}"),
-                        "couldn't hold a recovered scheduled message for the resume; it stays held for the next start"
+                        "couldn't hold a recovered scheduled message for the pause; it is cancelled with a notice"
                     );
-                    count_deliver_failure(hub, "recover");
+                    count_deliver_failure(hub, "hold");
+                    cancel_lost(hub, &entry.id);
+                    pause_notice(hub, &row.config);
                     continue;
                 }
             }
@@ -186,10 +193,12 @@ pub(crate) enum PauseHold {
     /// This row was not a fired delivery (or it is already back on its clock, or no longer exists): the caller
     /// keeps whatever it would have done with it.
     NotFired,
-    /// It was a fired delivery and the hold could not be written. Nothing will recover it — recovery takes only
-    /// `queued`, the sweep only `scheduled` — so the caller must cancel it and tell the user. This is reported
-    /// rather than guessed from the row's status, which can be stale: `mark_sent` runs on another path and can
-    /// land between this read and the failed write.
+    /// It was a fired delivery and the hold could not be written, so the caller must cancel it and tell the user.
+    /// This is reported rather than guessed from the row's status: that read can be stale, since `mark_sent` runs
+    /// on another path and can land between the read and the failed write, turning a `queued` row (which
+    /// `dispatch_pending` would recover at the next start) into a `sent` one (which nothing recovers). Rather than
+    /// answer differently for the two — and be wrong whenever the race runs — every failed hold says so, and the
+    /// message is cancelled aloud instead of maybe arriving after a restart.
     Lost,
 }
 
@@ -217,6 +226,18 @@ pub(crate) fn hold_if_fired(hub: &Arc<Hub>, entry_id: &str) -> PauseHold {
             PauseHold::Lost
         }
     }
+}
+
+/// Tells the bot's chat that its paused bot did not take a message, in the turn the chat is on so a running turn's
+/// steps stay in view. The same notice a message typed into a paused chat gets.
+pub(crate) fn pause_notice(hub: &Hub, cfg: &BotConfig) {
+    let data = serde_json::json!({"text": crate::agent::bot::PAUSED_NOTICE, "style": "info"});
+    hub.add_entry(
+        &crate::store::Lane::main(&cfg.id),
+        crate::store::EntryKind::Notice,
+        hub.store.live_turn(&cfg.id),
+        &data,
+    );
 }
 
 /// Cancels a fired delivery the pause could not hold, so nothing later reads it as still waiting. The caller says
@@ -1476,6 +1497,53 @@ mod tests {
             row.data["notBefore"], due_at,
             "the paused sweep did not fire it and rewrite the clock: {:?}",
             row.data
+        );
+        assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
+        f.hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// The hold's own write can fail. Nothing may then stay silent: the row is cancelled and the chat says the
+    /// message did not go. This drives the real `Lost` arm by making every `UPDATE entries` fail with a trigger on
+    /// the same database, which is the one way to reach that branch without a broken disk.
+    #[tokio::test]
+    async fn a_hold_that_cannot_be_written_is_cancelled_aloud() {
+        let f = Fixture::new();
+        let e = f.schedule("held by a failing store", 1);
+        let fired = crate::chat::messages::fire_scheduled(&f.hub, &f.hub.store.entry(&e.id).unwrap())
+            .unwrap()
+            .expect("the fire lands");
+        f.hub.update_bot(&json!({"id": "b", "paused": true})).unwrap();
+        // A write that would put the row back on its clock now fails, so `hold_again` cannot complete — while the
+        // cancel that follows still can. That isolates the `Lost` arm rather than breaking the store outright.
+        {
+            let db = rusqlite::Connection::open(f.dir.join("test.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse_the_hold BEFORE UPDATE ON entries
+                 WHEN json_extract(NEW.data, '$.status') = 'scheduled'
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+            )
+            .unwrap();
+        }
+        let cfg = f.hub.store.bot("b").unwrap().unwrap().config;
+        crate::chat::messages::hand_on(&f.hub, &cfg, &fired).expect("the hand-on runs");
+        // The actor refuses it at `Cmd::Send` off the queue, so give that pass its moment.
+        for _ in 0..80 {
+            if f.status_of(&e.id) == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // The row the hold could not save is cancelled, and the chat says so rather than leaving it in silence.
+        assert_eq!(f.status_of(&e.id), "cancelled", "a failed hold cancels the row");
+        assert!(
+            f.hub
+                .store
+                .history("b", i64::MAX, 50)
+                .unwrap()
+                .iter()
+                .any(|row| row.kind == "notice" && row.data["text"].as_str().is_some_and(|t| t.contains("paused"))),
+            "the user is told the message did not go"
         );
         assert!(f.prompts().is_empty(), "nothing was spent: {:?}", f.prompts());
         f.hub.shutdown().await;
