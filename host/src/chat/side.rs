@@ -142,7 +142,7 @@ fn start(hub: &Arc<Hub>, cfg: &BotConfig, question: &str, quote: Option<&str>, e
                     match crate::chat::schedule::hold_if_fired(&hub, id) {
                         // On its clock again: it waits silently for the resume.
                         crate::chat::schedule::PauseHold::Waiting => return,
-                        // Nothing would recover it: take it back now, and the notice below says why.
+                        // The hold could not be written: take it back now, and the notice below says why.
                         crate::chat::schedule::PauseHold::Lost => {
                             crate::chat::schedule::cancel_lost(&hub, id);
                         }
