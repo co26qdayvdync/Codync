@@ -674,6 +674,8 @@ mod tests {
     fn a_paused_clarification_wake_clears_its_ask() {
         let requests = Requests::default();
         let refusal = requests.open_review("lead", 8, "text", "to").unwrap();
+        // The wake's ask, which the pause's rollback must give back. (`open_review` leaves `asked` clear.)
+        requests.ask(refusal).unwrap();
         assert!(requests.0.locked().reviews.get(&refusal).unwrap().asked);
         requests.roll_back_unstarted(refusal, true);
         assert!(!requests.0.locked().reviews.get(&refusal).unwrap().asked, "the ask outlived the pause");

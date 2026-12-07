@@ -940,11 +940,13 @@ impl Actor {
     /// this queue keeps waiting and runs when the bot is resumed. A message that arrives while paused is refused
     /// at `Cmd::Send` instead. A host brief for this thread's own request is refused too: it is coordination, not the
     /// user's words. A bot's request ends as not started, replies go to their notices, a room's turn is dropped with
-    /// why, a workflow step is stopped, and a call's opening is not spoken. A hop-review wake is given back at once: an
-    /// approval its permit, a clarification the lead's next ask (`team::roll_back_unstarted`), never held for the
-    /// resume. Host turns (a task's report, the watchdog, a due follow-up) and compactions stay queued: they run when
-    /// it is resumed. A due routine run is cancelled instead (see below): its schedule continues from the next trigger
-    /// after the resume.
+    /// why, a workflow step is stopped, and a call's opening is not spoken. A lead's hop-review notice ends as not
+    /// started at once too: its request ends, and its unstarted review part rolls back through
+    /// `MessageLifetime::drop` (a review the user already denied goes with it), so the slot is free without a resume
+    /// and nothing of it runs later. A hop-review wake is given back at once: an approval its permit, a
+    /// clarification the lead's next ask (`team::roll_back_unstarted`), never held for the resume. Host turns (a
+    /// task's report, the watchdog, a due follow-up) and compactions stay queued: they run when it is resumed. A due
+    /// routine run is cancelled instead (see below): its schedule continues from the next trigger after the resume.
     pub(super) fn refuse_paused(&mut self) {
         // Before the partition, which keeps `Queued::User`: a host brief among them is not the user's to resume.
         let briefs: Vec<String> = self
@@ -972,6 +974,7 @@ impl Actor {
                     | Queued::WorkflowStep(_)
                     | Queued::Prompt { .. }
                     | Queued::RemoteReview { .. }
+                    | Queued::BotRequest(_)
             )
         });
         self.queue = kept.into_iter().collect();
@@ -993,6 +996,13 @@ impl Actor {
                 // at once and no stale-epoch wake is left to fire after the resume.
                 Queued::RemoteReview { refusal_id, control, .. } => {
                     self.hub.team.roll_back_unstarted(refusal_id, control);
+                }
+                // A lead's hop-review notice is coordination between bots too: its turn never starts, so the request
+                // ends as not started now, never held for the resume. Its end writes the terminal state, and
+                // `MessageLifetime::drop` (which runs because `mark_started` was never called) rolls the unstarted
+                // review part back (`abort_unsent_notice`), freeing the slot at once.
+                Queued::BotRequest(request) => {
+                    request.complete(Err(crate::chat::team::no_reply::not_started("this bot is paused")), false);
                 }
                 _ => unreachable!("only the queued kinds above are refused"),
             }

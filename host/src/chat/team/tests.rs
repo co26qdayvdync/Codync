@@ -1211,6 +1211,77 @@ async fn a_refused_send_runs_the_leads_notice_as_its_own_chat_turn() {
     f.shutdown().await;
 }
 
+/// A lead's notice that waited behind the lead's running turn is refused by the pause that stops the turn, not held
+/// for the resume: before any resume its review slot is free, the notice reads as not started, and the resume runs no
+/// old notice.
+#[tokio::test]
+async fn a_queued_lead_notice_fails_fast_at_a_pause() {
+    let f = Fixture::new();
+    let lead = f.hub.store.bot("a").unwrap().unwrap().config;
+    f.hub.store.save_bot(&BotConfig { lead: true, ..lead }).unwrap();
+    let blocked: BotConfig = serde_json::from_value(json!({"id": "w", "name": "w", "backend": "claude"})).unwrap();
+    f.hub.store.save_bot(&blocked).unwrap();
+    f.hub.set_hop_review(true).unwrap();
+
+    // The lead's own turn runs and holds, so the notice that arrives now can only wait in its queue.
+    f.send_to("a", "BLOCK await").await;
+    f.until(|| f.prompts_of("a").len() == 1).await;
+
+    let destination = remote::destination_of(&crate::network::Target {
+        network: "home".into(),
+        address: codync_network::Address { agent: "ada".into(), computer: "desk".into() },
+    });
+    // The refusal is its success path: it reports an error, with the review open and the notice queued for the lead.
+    review_or_refuse(&f.hub, &blocked, "w", "Ada on desk", "the refused letter", 8, &destination).unwrap_err();
+    // A message the user's next turn will answer, behind the running one.
+    f.send_to("a", "keep me").await;
+    // The actor is still setting the running turn up, so it has not read the notice yet. A command that answers
+    // proves it read everything before it: the notice is in the queue, not still in the channel, when the pause
+    // lands. (A notice read after the pause starts is refused by the sender-side epoch guard instead, which is a
+    // different path from the one this test pins.)
+    let (handled, handled_rx) = tokio::sync::oneshot::channel();
+    f.hub.send_cmd("a", Cmd::SendToUser { text: "read through".into(), quote: None, reply: handled }).unwrap();
+    let _ = handled_rx.await.expect("the actor read the commands before the marker");
+    let notice = f
+        .hub
+        .store
+        .history("a", i64::MAX, 200)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "notice" && e.data["hopLift"] == true)
+        .expect("the notice is in the lead's chat");
+    assert_eq!(notice.data["status"], "queued", "{:?}", notice.data);
+    let refusal = f.hub.team.refusal_for("w").expect("the review is open for its lead notice");
+
+    // The pause stops the running turn and refuses what waited behind it at once: no resume has happened yet.
+    f.hub.update_bot(&json!({"id": "a", "paused": true})).unwrap();
+    f.until(|| f.hub.team.refusal_for("w").is_none()).await;
+    assert!(!f.hub.team.refusal_open(refusal), "the refused notice left its review open");
+    let now = f.hub.store.entry(&notice.id).unwrap();
+    assert_eq!(now.data["status"], "failed", "the notice was held for the resume: {:?}", now.data);
+    assert!(
+        now.data["botMessage"]["detail"].as_str().is_some_and(|detail| detail.contains("this bot is paused")),
+        "the notice does not say why: {:?}",
+        now.data
+    );
+    assert_eq!(f.prompts_of("a").len(), 1, "the notice reached the agent during the pause");
+
+    // And the resume runs no old notice: the queued user message runs, not the refused review's notice.
+    f.hub.update_bot(&json!({"id": "a", "paused": false})).unwrap();
+    f.until(|| f.prompts_of("a").len() == 2).await;
+    assert!(
+        f.prompts_of("a").get(1).is_some_and(|prompt| prompt.contains("keep me")),
+        "the resume did not run the message that waited: {:?}",
+        f.prompts_of("a")
+    );
+    assert!(
+        f.prompts_of("a").iter().all(|prompt| !prompt.contains("outbound chain stopped")),
+        "a refused notice ran after the resume: {:?}",
+        f.prompts_of("a")
+    );
+    f.shutdown().await;
+}
+
 /// The brake is off unless the user turns it on: past 90% (or any percent), a chain of bots that have it off goes on.
 #[test]
 fn a_chain_with_the_brake_off_goes_on_near_the_usage_limit() {
