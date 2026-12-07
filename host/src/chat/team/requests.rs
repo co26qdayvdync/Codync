@@ -643,6 +643,42 @@ fn cut(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A lead notice the pause refused before it started frees its review slot at once: the request's end drops the
+    /// review, so `refusal_for` is clear and a new review opens without waiting for a resume.
+    #[test]
+    fn a_refused_lead_notice_frees_its_review_slot() {
+        let requests = Requests::default();
+        let refusal = requests.open_review("lead", 8, "text", "to").unwrap();
+        assert_eq!(requests.refusal_for("lead"), Some(refusal));
+        // What the request's end does for a notice whose turn never started.
+        requests.abort_unsent_notice("lead", refusal);
+        assert!(requests.refusal_for("lead").is_none(), "the review slot is still taken after the refusal");
+        assert!(requests.open_review("lead", 8, "again", "to").is_some(), "a new review cannot open");
+    }
+
+    /// An approval wake rolled back at the pause gives its permit back, and its review is no longer approved, so
+    /// nothing is left to fire after a resume.
+    #[test]
+    fn a_paused_approval_wake_gives_its_permit_back() {
+        let requests = Requests::default();
+        let refusal = requests.open_review("lead", 8, "text", "to").unwrap();
+        requests.approve(refusal).unwrap();
+        assert_eq!(requests.current_permit("lead").unwrap(), refusal);
+        requests.roll_back_unstarted(refusal, false);
+        assert!(requests.current_permit("lead").is_err(), "the permit outlived the pause");
+        assert!(!requests.0.locked().reviews.get(&refusal).unwrap().approved, "the review stayed approved");
+    }
+
+    /// A clarification wake rolled back at the pause clears its ask, so the lead may ask again.
+    #[test]
+    fn a_paused_clarification_wake_clears_its_ask() {
+        let requests = Requests::default();
+        let refusal = requests.open_review("lead", 8, "text", "to").unwrap();
+        assert!(requests.0.locked().reviews.get(&refusal).unwrap().asked);
+        requests.roll_back_unstarted(refusal, true);
+        assert!(!requests.0.locked().reviews.get(&refusal).unwrap().asked, "the ask outlived the pause");
+    }
+
     #[test]
     fn a_long_chain_goes_on_counting_its_hops() {
         let requests = Requests::default();

@@ -765,6 +765,16 @@ impl Actor {
         self.relay.carried = None;
         self.turn = None;
         self.reply_hops = None;
+        // A hop-review wake that never reached its bot, or whose turn the pause stopped, gives back exactly what it
+        // took: an approval its permit, a clarification the lead's next ask. A pause fails coordination between bots
+        // fast; it is never held for the resume.
+        if let Some((refusal, control)) = self.review_refusal.take() {
+            self.hub.team.roll_back_unstarted(refusal, control);
+        }
+        // A lead notice whose turn never started is refused now, not held for a resume that admission would fail:
+        // the request's terminal state is written and its end drops the review (`abort_unsent_notice`), so
+        // `refusal_for(actor)` is clear and a new review can open without a resume.
+        self.complete_request(Err(crate::chat::team::no_reply::not_started("this bot is paused")), false);
         self.end_host_turn(false);
         crate::chat::memory::turns::drop_turn(&self.cfg.id);
         self.set_inflight(false);

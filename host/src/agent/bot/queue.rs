@@ -922,9 +922,11 @@ impl Actor {
     /// this queue keeps waiting and runs when the bot is resumed. A message that arrives while paused is refused
     /// at `Cmd::Send` instead. A host brief for this thread's own request is refused too: it is coordination, not the
     /// user's words. A bot's request ends as not started, replies go to their notices, a room's turn is dropped with
-    /// why, a workflow step is stopped, and a call's opening is not spoken. Host turns (a task's report, the watchdog,
-    /// a due follow-up) and compactions stay queued: they run when it is resumed. A due routine run is cancelled
-    /// instead (see below): its schedule continues from the next trigger after the resume.
+    /// why, a workflow step is stopped, and a call's opening is not spoken. A hop-review wake is given back at once: an
+    /// approval its permit, a clarification the lead's next ask (`team::roll_back_unstarted`), never held for the
+    /// resume. Host turns (a task's report, the watchdog, a due follow-up) and compactions stay queued: they run when
+    /// it is resumed. A due routine run is cancelled instead (see below): its schedule continues from the next trigger
+    /// after the resume.
     pub(super) fn refuse_paused(&mut self) {
         // Before the partition, which keeps `Queued::User`: a host brief among them is not the user's to resume.
         let briefs: Vec<String> = self
@@ -945,7 +947,14 @@ impl Actor {
             }
         }
         let (kept, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut self.queue).into_iter().partition(|q| {
-            !matches!(&q.item, Queued::BotReply(_) | Queued::Group(_) | Queued::WorkflowStep(_) | Queued::Prompt { .. })
+            !matches!(
+                &q.item,
+                Queued::BotReply(_)
+                    | Queued::Group(_)
+                    | Queued::WorkflowStep(_)
+                    | Queued::Prompt { .. }
+                    | Queued::RemoteReview { .. }
+            )
         });
         self.queue = kept.into_iter().collect();
         for item in refused {
@@ -961,6 +970,12 @@ impl Actor {
                 // A call opening speaks on the call. Stop drops one that is still queued; a pause does too,
                 // so it is not started later with the epoch from before the pause.
                 Queued::Prompt { .. } => {}
+                // Coordination between bots, not the user's work: fail fast at the pause and give back exactly what
+                // the wake took (an approval its permit, a clarification the lead's next ask), so the slot is free
+                // at once and no stale-epoch wake is left to fire after the resume.
+                Queued::RemoteReview { refusal_id, control, .. } => {
+                    self.hub.team.roll_back_unstarted(refusal_id, control);
+                }
                 _ => unreachable!("only the queued kinds above are refused"),
             }
         }
