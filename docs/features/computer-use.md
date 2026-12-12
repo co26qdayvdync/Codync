@@ -39,7 +39,7 @@ The tools come from [cua-driver](https://github.com/trycua/cua) (MIT), which wor
 
 On macOS, windows on another Space have no accessibility tree, so background actions there are refused; the driver says so and suggests `delivery_mode: "foreground"`.
 
-Computer use needs Remote screen on where Codync Screen takes part (macOS, Linux); on Windows it is always available. The host's screen state says which (`computerUse`), and the bot editor's toggle explains it.
+Computer use needs Remote screen on only where Codync Screen takes part (macOS, and Linux desktops the driver doesn't support); on Windows and on Linux X11 and Sway the host runs the driver itself, so it is always available there, Remote screen on or off, and on Linux it doesn't need Codync Screen at all (so it works on Ubuntu 22.04, where Codync Screen's glibc 2.39 is missing). The host's screen state says whether bots can act now (`computerUse`: always on Windows and Linux X11/Sway; elsewhere once Codync Screen runs with Remote screen on and both grants), every client's `controlReady` is just that, and the bot editor's toggle explains it (mentioning watching and taking over only while the screen can be watched). A call refused because Remote screen is off, or the bot's switch, is counted as `computer_refused`.
 
 ## Tools
 
@@ -50,7 +50,14 @@ Descriptions come from the running driver, so they match the platform; when it c
 
 `type_login {login, field, pid?}` (`screen/login.rs`): the focused control of that app is read (app, page URL, secure field), the host checks it against the login, then types through the driver into that app in the background (macOS) or into the checked front window (Linux); the driver's reply is not passed on. On Windows the host itself writes the value into the control it checked.
 
-Codync Screen reads the control on macOS and Linux (`focusedField`). Windows has no Codync Screen, so the host reads it with UI Automation (`screen/focus_windows.rs`):
+Codync Screen reads the control on macOS (`focusedField`). On Linux the host reads it itself over AT-SPI (`screen/focus_linux.rs`), so `type_login` works without Codync Screen on X11 and Sway; it reads what Codync Screen used to:
+
+- The control with keyboard focus in the active window (Linux has one focus, so `pid` can't pick another app), and its app's AT-SPI name.
+- A password field is one whose role is `PasswordText`.
+- The nearest `DocumentWeb` around the control is its page, by its `DocURL`; a web document that doesn't say its address refuses the call (it is never checked as the app instead). An app that doesn't answer within 10 seconds refuses.
+- The driver (X11, Sway) or Codync Screen's portal input (other desktops) then types into the front window it checked.
+
+Windows has no Codync Screen, so the host reads it with UI Automation (`screen/focus_windows.rs`):
 
 - Windows has one keyboard focus, so the app must be in front: a `pid` that isn't the focused control's process is refused.
 - The app is the program's file name (`msedge`, `slack`).
@@ -64,7 +71,7 @@ Codync Screen reads the control on macOS and Linux (`focusedField`). Windows has
 
 - macOS: the `Screen` target's *Embed cua-driver* build phase puts it in `CodyncScreen.app/Contents/Helpers/`. electron-builder leaves its Developer ID signature alone (`mac.signIgnore`).
 - Windows: `tools/native-host.mjs` puts `cua-driver.exe` and `cua-driver-uia.exe` next to the host in `resources/`.
-- Linux: the host release archive carries `cua-driver` (needs libX11, libXi and libxkbcommon); `install.sh`, Homebrew and `codync-host update` put it next to the host.
+- Linux: the host release archive carries `cua-driver` (needs libX11, libXi and libxkbcommon, and glibc 2.30: checked on Ubuntu 22.04, glibc 2.35, for both x86_64 and arm64 builds of 0.34.0); `install.sh`, Homebrew and `codync-host update` put it next to the host.
 
 Updating the driver: change `driver.json` (version, tag, assets and sums from the release's `SHA256SUMS`), run `node packaging/cua-driver/tools.mjs <path to the new cua-driver>`, check the tool list diff, and run the checks below.
 
