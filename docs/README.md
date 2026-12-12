@@ -95,7 +95,7 @@ Source review, a passing build, local integration tests and production acceptanc
 - [Personal agent: daily and project work](plans/personal-agent-experience.md) (the roadmap's first milestone; in progress) and [bots, projects and threads](plans/bots-projects-threads.md) (built; open questions left)
 - [Learning from DeepSeek's Super-agent](plans/superagent-lessons.md) (built except §2; §4 built, then reverted)
 - [Idle stop and the prompt cache](plans/idle-and-prompt-cache.md) (partly built)
-- [Host handoff state](plans/host-handoff-state.md) (the database as the source of truth for what a restarted host takes over: every in-memory field classified, approval cards as stored actions, a kill-and-restart harness; proposed)
+- [Host handoff state](plans/host-handoff-state.md) (the database as the source of truth for what a restarted host takes over: every in-memory field classified, approval cards as stored actions, a kill-and-restart harness; approved, phases 0–1 in progress)
 - [Plan threads](plans/plan-threads.md) (a read-only thread that plans with the user and keeps the plan, turned into a working thread when the user agrees; built)
 - [Thread lifecycle and mailbox](plans/thread-lifecycle-and-mailbox.md) (a thread's phases from queued to archive, and a durable inbox/outbox between a thread and its chat; proposed)
 - [Bot messaging limits](plans/bot-messaging-limits.md) (what the `message_bot` slots, hops and usage guard each protect against; slots bound only requests waiting to start, built; the rest proposed)
