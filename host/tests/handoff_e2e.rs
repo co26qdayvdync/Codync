@@ -111,6 +111,28 @@ async fn a_turn_stopped_as_the_host_stops_doesnt_go_on_after_the_restart() {
     assert!(stopped.contains("\"cancel\""), "the host said why the agent stopped with it: {stopped}");
 }
 
+/// The same stop where the agent runs without a shim (shims off, Windows): the agent stops with the host either way,
+/// and the turn the user stopped isn't resumed by the next host.
+#[tokio::test]
+async fn a_turn_stopped_as_the_host_stops_isnt_resumed_without_a_shim() {
+    if common::python_missing() {
+        return;
+    }
+    let mut host = Host::start().await;
+    let (bot, folder) = kept_bot(&host, json!({})).await;
+    host.call("send", json!({"botId": bot, "text": "go"})).await;
+    wait_for(&host, &bot, "the turn starts", says("Started.")).await;
+    // The agent ignores the cancel: it would finish once released.
+    host.call("stop", json!({"botId": bot})).await;
+
+    host.restart(|_| {}).await;
+    std::fs::write(folder.join("release"), "").unwrap();
+    idle(&host, &bot).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let history = entries(&host, &bot).await;
+    assert!(!history.iter().any(|e| says("Finished.")(e) || says("Resumed.")(e)), "{history:#?}");
+}
+
 /// A thread whose row a previous host left in another mode than its bot's runs as its bot is set from the first
 /// turn after the restart: its actor starts from the aligned row, not the stale one (`approvals_sync_failed` `stale`).
 #[tokio::test]

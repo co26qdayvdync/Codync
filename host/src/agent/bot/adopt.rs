@@ -144,6 +144,11 @@ impl Actor {
     /// (with what it runs in the background), when nothing tying it to this process is lost. Whether it did; if not,
     /// the agent is stopped as before, and why is logged and reported (`turn_kept` `failed`).
     pub(super) async fn leave_running(&mut self) -> bool {
+        if self.turn.is_some() && (self.stop_requested || self.cancel_deadline.is_some()) {
+            // What the user stopped (or a rewind did) ends with this host, whether its agent runs in a shim or not:
+            // the next one doesn't resume it.
+            self.set_inflight(false);
+        }
         let Some(conn) = &self.conn else { return false };
         if !self.hub.is_stopping() {
             return false;
@@ -165,10 +170,6 @@ impl Actor {
             self.leave_turn().await
         };
         let Err(why) = left else { return true };
-        if matches!(why, Unkept::Tied(Tie::Cancel)) && !idle {
-            // What the user stopped ends with this host: the next one doesn't resume it.
-            self.set_inflight(false);
-        }
         // A thread whose task still works loses it with the agent (`work::pick_up` fails it as cut off).
         let task = self.task_works();
         tracing::info!(bot = %self.cfg.id, why = why.name(), idle, task, "the agent stops with the host");
