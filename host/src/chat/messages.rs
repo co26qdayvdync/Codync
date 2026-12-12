@@ -72,14 +72,20 @@ pub fn hand_on(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// At host start, once the bots' actors run: the user's messages the last host left queued behind a turn go to their
-/// bots again, oldest first, each behind whatever its bot takes over or resumes. One with no chat to run in (its bot
-/// gone, a thread whose task ended) is marked failed, as every queued message was before.
-pub fn hand_on_queued(hub: &Arc<Hub>) {
-    let queued = hub.store.queued_at_start().unwrap_or_else(|error| {
+/// At host start, before any actor runs or work is restored: the user's messages the last host left queued behind a
+/// turn. Read this early so a message this host posts and queues itself as it starts (a waiting task's opening
+/// message) isn't handed on a second time by [`hand_on_queued`].
+pub fn left_queued(hub: &Hub) -> Vec<Entry> {
+    hub.store.queued_at_start().unwrap_or_else(|error| {
         tracing::warn!(error = format!("{error:#}"), "couldn't read the queued messages");
         Vec::new()
-    });
+    })
+}
+
+/// At host start, once the bots' actors run: the messages [`left_queued`] read go to their bots again, oldest first,
+/// each behind whatever its bot takes over or resumes. One with no chat to run in (its bot gone, a thread whose task
+/// ended) is marked failed, as every queued message was before.
+pub fn hand_on_queued(hub: &Arc<Hub>, queued: Vec<Entry>) {
     for e in queued {
         let outcome = hand_on_again(hub, &e);
         if !matches!(outcome, analytics::QueuedRestore::Sent) {
@@ -153,10 +159,24 @@ mod tests {
         };
         let ids = [queued("gone"), queued("thread-1"), queued("b1")];
 
-        hand_on_queued(&hub);
+        hand_on_queued(&hub, left_queued(&hub));
         for id in &ids {
             assert_eq!(hub.store.entry(id).expect("still there").data["status"], "failed", "{id}");
         }
         assert!(hub.store.queued_at_start().expect("read").is_empty());
+    }
+
+    /// A message this host posts and queues as it starts (a waiting task's opening message, already sent to its actor)
+    /// isn't in what the last host left, so it isn't handed on, and run, a second time.
+    #[test]
+    fn a_message_queued_after_the_start_snapshot_isnt_handed_on_again() {
+        let hub = hub();
+        hub.store.save_bot(&bot("b1", "Mika", "/tmp")).expect("saved");
+        let left = left_queued(&hub);
+        let data = json!({"text": "opening", "status": "queued"});
+        let id = hub.add_entry(&Lane::main("b1"), EntryKind::User, 1, &data).expect("added").id;
+
+        hand_on_queued(&hub, left);
+        assert_eq!(hub.store.entry(&id).expect("still there").data["status"], "queued");
     }
 }
