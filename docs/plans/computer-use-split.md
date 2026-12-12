@@ -76,6 +76,21 @@ Stays in the host: the `computer` MCP tool list per backend, plan threads look-o
 - It becomes optional: the host runs fine without it, and the capability says "remote screen: unsupported, helper missing / GStreamer missing (plugin) / too old a system". `install.sh`, Homebrew and `codync-host update` install it when it can run, and skip it with a reason when it can't.
 - `apps/screen-macos` keeps its behavior: Screen Recording and Accessibility owner, cua-driver starter, AX focused field, capture and WebRTC. Only its protocol decoding gets a fixture test.
 
+### Why Codync Screen holds the macOS grants
+
+Decided 2026-12-13. On macOS, Codync Screen stays the only holder of Screen Recording and Accessibility; the host never gets them, and the split doesn't move them.
+
+- **Agents' shell commands must not inherit them.** macOS attributes a child process to its responsible app. If the host held the grants, every command an agent runs under it would hold them too: an npm install script calling `screencapture`, or anything posting events, would reach the screen and the keyboard past the host's **Use the computer** switch, plan threads' look-only rule and `type_login`'s checks. With the grants in Codync Screen, the only way to the screen is the host's `computer` tools, which apply those rules.
+- **Native APIs.** Capture and encoding use ScreenCaptureKit and VideoToolbox from Swift.
+- **The host decides, Codync Screen executes.** Which bot may use the computer, and with which tools, is always the host's policy (`host/src/screen/`); Codync Screen starts the driver and answers requests, and holds no policy of its own.
+- **Windows and X11 have no such gate.** Any process of the user can capture the screen and send input there, so the host's rules cover bots using the `computer` tools, not an agent's own shell. Only the planned codync-sandbox can limit that direct access.
+
+**Known gap: screen.sock has no peer authentication.** `~/.codync/screen.sock` is a user-owned socket (mode 0600), so any process of the same user can connect. An agent could stop the host, bind the socket itself and impersonate the host to Codync Screen, getting the driver socket and the grants' reach. The fix to plan:
+
+- Both sides check the peer before the first message: on macOS, the peer's code signature (Codync Screen checks that the peer is the signed `codync-host` of the same team, by audit token; the host checks Codync Screen the same way); on Linux, the peer's executable through `SO_PEERCRED` (the host's own `codync-screen` beside it).
+- codync-sandbox hides `~/.codync` (the socket, the token, the data folder) from agents.
+- It goes with phase 1, since the protocol work already touches both ends of the socket.
+
 ### Building codync-screen for more distros
 
 Two ways, to settle in phase 0's spike (decision 3):
