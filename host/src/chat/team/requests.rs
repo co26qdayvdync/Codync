@@ -1,9 +1,11 @@
 //! Admission and capacity for bot messages, and the hops each one's chain has taken.
 
-use super::{Back, BotRequest};
+use super::{Back, BotRequest, Starting};
 use crate::LockExt;
+use crate::analytics::{self, Event};
 use anyhow::{Result, bail};
 use codync_network::Access;
+use serde_json::Map;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -122,29 +124,56 @@ impl Requests {
     }
 
     /// Request `id`'s turn is about to run: what it is asked, its sender's ceiling, the chain's hops and the pause
-    /// generation it is admitted under. None once it ended, or once a pause since it was made refused it: a paused bot
-    /// answers nothing, and a resume that reached this room turn first does not retract the request's own moment
-    /// (`pause_epoch`, which the caller carries onto the turn's admission).
+    /// generation it is admitted under. None once it ended, once a pause since it was made refused it (a paused bot
+    /// answers nothing, and a resume that reached this room turn first does not retract the request's own moment:
+    /// `pause_epoch`, which the caller carries onto the turn's admission), or once the user stopped it while it
+    /// started: its turn mustn't run.
     pub fn begin(&self, hub: &crate::hub::Hub, id: &str) -> Option<Begun> {
-        // Taken out while it is marked: `start` writes entries, which mustn't happen under this lock.
-        let (mut request, _) = {
-            let mut state = self.0.locked();
-            let at = state.open.iter().position(|(r, _)| r.lifetime.request_id == id)?;
-            state.open.remove(at)
+        // A pause since the request was made refuses it before it is marked, so no started notice is written and its
+        // sender's place goes back with it.
+        let (member, pause_epoch) = {
+            let state = self.0.locked();
+            let (request, _) = state.open.iter().find(|(r, _)| r.lifetime.request_id == id)?;
+            (request.member().to_owned(), request.pause_epoch)
         };
-        if hub.paused(request.member()) || hub.pause.epoch(request.member()) != request.pause_epoch {
-            request.fail(&super::no_reply::not_started("this bot is paused"));
+        if hub.paused(&member) || hub.pause.epoch(&member) != pause_epoch {
+            self.take(id)?.fail(&super::no_reply::not_started("this bot is paused"));
             return None;
         }
-        request.lifetime.start();
-        let begun = Begun {
-            prompt: request.lead.clone(),
-            access: request.access,
-            hops: request.lifetime.hops,
-            pause_epoch: request.pause_epoch,
-        };
-        self.0.locked().open.push((request, true));
-        Some(begun)
+        let (starting, asked) = self.mark_started(id)?;
+        let (prompt, access, hops, pause_epoch) = self.taken_up(id, starting, asked)?;
+        Some(Begun { prompt, access, hops, pause_epoch })
+    }
+
+    /// Tells the others request `id` was taken up (`starting`), then hands back what it asks, unless a Stop ended it
+    /// since it was marked.
+    pub(super) fn taken_up(
+        &self,
+        id: &str,
+        starting: Starting,
+        asked: (String, Access, u8, u64),
+    ) -> Option<(String, Access, u8, u64)> {
+        let hub = starting.hub.clone();
+        starting.apply();
+        if self.is_open(id) {
+            return Some(asked);
+        }
+        analytics::capture(&hub, Event::BotRequestStoppedStarting, Map::new());
+        None
+    }
+
+    /// Marks request `id` taken up. It stays among the open requests meanwhile, so a Stop finds and cancels it; what
+    /// starting tells the others runs after this lock is let go (`Starting::apply`).
+    pub(super) fn mark_started(&self, id: &str) -> Option<(Starting, (String, Access, u8, u64))> {
+        let mut state = self.0.locked();
+        let (request, started) = state.open.iter_mut().find(|(r, _)| r.lifetime.request_id == id)?;
+        *started = true;
+        let asked = (request.lead.clone(), request.access, request.lifetime.hops, request.pause_epoch);
+        Some((request.lifetime.mark_started(), asked))
+    }
+
+    pub(super) fn is_open(&self, id: &str) -> bool {
+        self.0.locked().open.iter().any(|(r, _)| r.lifetime.request_id == id)
     }
 
     /// Request `id`, taken out: the caller ends it.
