@@ -87,11 +87,17 @@ Decided 2026-12-13. On macOS, Codync Screen stays the only holder of Screen Reco
 - **The host decides, Codync Screen executes.** Which bot may use the computer, and with which tools, is always the host's policy (`host/src/screen/`); Codync Screen starts the driver and answers requests, and holds no policy of its own.
 - **Windows and X11 have no such gate.** Any process of the user can capture the screen and send input there, so the host's rules cover bots using the `computer` tools, not an agent's own shell. Only the planned codync-sandbox can limit that direct access.
 
-**Known gap: screen.sock has no peer authentication.** `~/.codync/screen.sock` is a user-owned socket (mode 0600), so any process of the same user can connect. An agent could stop the host, bind the socket itself and impersonate the host to Codync Screen, getting the driver socket and the grants' reach. The fix to plan:
+**Known gaps: two sockets reach the grants without checking who connects.** Until both are closed, "only through the host's `computer` tools" holds against an agent's commands that capture or post events themselves, not against one that talks to these sockets:
 
-- Both sides check the peer before the first message: on macOS, the peer's code signature (Codync Screen checks that the peer is the signed `codync-host` of the same team, by audit token; the host checks Codync Screen the same way); on Linux, the peer's executable through `SO_PEERCRED` (the host's own `codync-screen` beside it).
-- codync-sandbox hides `~/.codync` (the socket, the token, the data folder) from agents.
-- It goes with phase 1, since the protocol work already touches both ends of the socket.
+- **The driver socket (open today).** Codync Screen starts cua-driver listening on `$TMPDIR/codync[-dev]-cua/cua.sock` (`Driver.swift`), and the host connects to it directly (`cua.rs`). The folder is private to the user, but every process of the user, an agent's shell included, can connect and call the driver's tools with Codync Screen's grants, past every host rule. This is the larger gap, and it needs its own fix soon rather than waiting for this plan. Ways to close it, to pick in that fix: Codync Screen talks to the driver over a pipe only it holds (if cua-driver can serve on stdin/stdout) and relays the host's calls over screen.sock, or Codync Screen checks the peer of each driver connection by proxying the socket; cua-driver itself has no peer check to turn on.
+- **screen.sock (no peer authentication).** `~/.codync/screen.sock` is a user-owned socket (mode 0600), so any process of the same user can connect. An agent could stop the host, bind the socket itself and impersonate the host to Codync Screen, getting the driver socket and the grants' reach.
+
+The fix to plan:
+
+- Both sides of screen.sock check the peer before the first message: on macOS, the peer's code signature (Codync Screen checks that the peer is the signed `codync-host` of the same team, by audit token; the host checks Codync Screen the same way); on Linux, the peer's executable through `SO_PEERCRED` (the host's own `codync-screen` beside it).
+- The driver is reachable only through Codync Screen, so that check covers it too.
+- codync-sandbox hides `~/.codync` (the socket, the token, the data folder) and the driver's folder from agents.
+- The screen.sock check goes with phase 1, since the protocol work already touches both ends of the socket; the driver socket fix goes first, on its own.
 
 ### Building codync-screen for more distros
 
