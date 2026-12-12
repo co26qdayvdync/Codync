@@ -579,11 +579,13 @@ impl Store {
     }
 
     /// The user's messages left `queued` behind a turn by the last host, oldest first: the next host hands them to
-    /// their bots again (`chat::messages::hand_on_queued`), since the queue itself lived in the last one's memory.
+    /// their bots again (`chat::messages::hand_on_queued`), since the queue itself lived in the last one's memory. Not
+    /// a removed copy: one written again below a *New session* divider is in the chat as its newer entry.
     pub fn queued_at_start(&self) -> Result<Vec<Entry>> {
         let c = self.db.locked();
         let mut st = c.prepare(&format!(
             "SELECT {ENTRY_COLS} FROM entries WHERE kind = 'user' AND json_extract(data, '$.status') = 'queued'
+               AND {NOT_REMOVED}
               ORDER BY seq"
         ))?;
         Ok(st.query_map([], row_entry)?.collect::<rusqlite::Result<_>>()?)
@@ -764,6 +766,19 @@ mod tests {
         let queued: Vec<String> = s.queued_at_start().unwrap().into_iter().map(|e| e.id).collect();
         assert_eq!(queued, [first.id, second.id], "oldest first");
         assert_eq!(s.expire_pending().unwrap().closed, 0, "idempotent");
+    }
+
+    /// A queued message written again below a *New session* divider leaves a removed copy behind: only the copy the
+    /// chat shows goes to the bot at the next start, or the bot would get the message twice.
+    #[test]
+    fn a_removed_copy_of_a_queued_message_isnt_handed_on_at_start() {
+        let s = temp_store();
+        let lane = Lane::main("b1");
+        let gone = serde_json::json!({"status": "queued", "removed": true});
+        s.insert_entry(&lane, EntryKind::User, 2, &gone).unwrap();
+        let moved = s.insert_entry(&lane, EntryKind::User, 2, &serde_json::json!({"status": "queued"})).unwrap();
+        let queued: Vec<String> = s.queued_at_start().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(queued, [moved.id]);
     }
 
     #[test]
