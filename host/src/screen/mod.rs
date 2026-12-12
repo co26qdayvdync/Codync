@@ -42,6 +42,8 @@ mod computer;
 mod cua;
 #[cfg(target_os = "linux")]
 mod focus_linux;
+#[cfg(any(target_os = "linux", test))]
+mod focus_tree;
 #[cfg(windows)]
 mod focus_windows;
 mod helper;
