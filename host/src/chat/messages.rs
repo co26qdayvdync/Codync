@@ -131,3 +131,32 @@ fn report_skills(hub: &Hub, cfg: &BotConfig, e: &Entry) {
     }
     analytics::skill_command_sent(hub, asked);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::calls::context::tests::{bot, hub};
+    use serde_json::json;
+
+    /// A message left queued whose chat can't take it any more (its bot gone, a thread whose task ended, a bot whose
+    /// actor doesn't run) doesn't wait for ever: it reads failed, as every queued message did after a restart.
+    #[test]
+    fn a_queued_message_with_no_chat_to_run_in_fails_at_host_start() {
+        let hub = hub();
+        let owner = bot("b1", "Mika", "/tmp");
+        hub.store.save_bot(&owner).expect("saved");
+        let thread = BotConfig { id: "thread-1".into(), thread_of: Some("b1".into()), ..owner };
+        hub.store.save_bot(&thread).expect("saved");
+        let queued = |chat: &str| {
+            let data = json!({"text": "later", "status": "queued"});
+            hub.add_entry(&Lane::main(chat), EntryKind::User, 1, &data).expect("added").id
+        };
+        let ids = [queued("gone"), queued("thread-1"), queued("b1")];
+
+        hand_on_queued(&hub);
+        for id in &ids {
+            assert_eq!(hub.store.entry(id).expect("still there").data["status"], "failed", "{id}");
+        }
+        assert!(hub.store.queued_at_start().expect("read").is_empty());
+    }
+}
