@@ -1,9 +1,9 @@
 # Host handoff state: the database as the source of truth
 
-**Status: proposed** (2026-12-12). The owner asked for the host's in-memory working state to be recorded through one
+**Status: approved** (2026-12-12; the owner approved the design and every recommendation, see
+[decisions](#decisions)). Phases 0 and 1 are being built; later phases are not started. The owner asked for the host's in-memory working state to be recorded through one
 database mechanism, so that whatever a new host needs from the old one goes through a single consistent design and
 fewer things are forgotten ("盡量把在 RAM 裡面的工作狀態都 DUMP 出來透過統一 DB 架構紀錄，未來 host 有新的需要交接的資料也可以透過一致化的架構減少錯誤").
-Decisions waiting for the owner are under [open questions](#open-questions).
 
 Sources of truth this plan builds on (read them first; this page only says what changes):
 [agents that outlive a host restart](../architecture/agent-shim.md), [architecture](../architecture/overview.md),
@@ -264,7 +264,7 @@ Each phase is its own PR into `dev`, through after-code-change.
    rows for every action state.
 3. **The actor row.** `Durable`, the `durable` table, `#[derive(Handoff)]` on `Actor`/`Conn`, `Kept` and
    `turn.inflight` replaced, the queue persisted. Written as state changes, so a crashed host's agent can be adopted.
-   That needs [open question 1](#open-questions).
+   The shim keeps an agent on a crash ([decision 1](#decisions)).
 4. **Everything else**, kind by kind: ceilings, remote waits, assistant replies, memory write credit, the network
    outbox and dedupe, sign-ins in progress (short-lived, with expiry), the remaining kv families onto `Durable`. The
    repo lint for hub service state turns on once the table of registered types is complete.
@@ -289,15 +289,19 @@ Each phase is its own PR into `dev`, through after-code-change.
 - **Scope creep.** "Everything in RAM" is about 70 actor fields and 30 services. The classification makes most of them
   derived; only phase 1–3 are needed to fix today's losses. Phase 4 can stop wherever the data says losses stop.
 
-## Open questions
+## Decisions
 
-1. **Should the shim keep an agent when its host crashes?** Today only `Detach` leaves an agent running, so a crashed
-   host never leaves an orphan, and the turn resumes the old way. Writing state as it changes is what makes adopting
-   after a crash possible: the shim would wait (like `UNATTENDED`, 10 minutes) on any disconnect, and the next host
-   adopts from the database. Proposed: yes, from phase 3, with the shim stopping the agent if no host attaches in time.
-2. **Stale approvals:** fail with why (proposed), or re-show the card with the new content?
-3. **External effects whose result can't be checked:** fail with "check before retrying" (proposed), or run again?
-4. **Phase 1's old card:** marked void with a new card beside it (proposed; no new mechanism), or wait for phase 2 so the
-   same card stays?
-5. **Generated or hand-written rows:** a derive macro (proposed: the compiler enforces the classification) or a
-   hand-written row type with a test that lists `Actor`'s fields by reflection?
+Made by the owner on 2026-12-12 ("幫我實作都使用你的建議就好": every recommendation taken).
+
+1. **The shim keeps an agent when its host crashes**, from phase 3. On any disconnect, not only `Detach`, it waits up
+   to 10 minutes (as `UNATTENDED` does) for a host to attach, then stops the agent. Writing state as it changes is what
+   lets the next host adopt from the database.
+2. **A stale approval fails with why.** When the target changed between the card and its execution (`hash` or
+   `data_rev` differ: the team edited, the routine deleted), the action ends `failed` saying what changed. The card is
+   not shown again.
+3. **An external effect that can't be checked ends `failed`** with "interrupted by a host restart; check before
+   retrying", and the user is asked to check. It is never run again on its own.
+4. **Phase 1's old card is marked void** beside the new card the re-sent request makes. It ships first, with no new
+   mechanism; keeping the same card waits for phase 2's table.
+5. **Fields are classified by a derive macro** (`#[derive(Handoff)]`): the build fails on an actor field without a
+   class.
