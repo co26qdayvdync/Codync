@@ -284,6 +284,10 @@ pub enum Event {
     /// `credentials` | `start`, `codync-host mcp local` couldn't start it; `runtime`: `docker` | `npx` | `uvx` | `dnx`
     /// | `custom`; `market::unavailable`).
     ConnectorUnavailable,
+    /// A remote connector's sign-in ended on its own, so it shows as signed out until the user signs in again
+    /// (`connector`: catalog name or `custom`; `reason`: `no_refresh_token` | `revoked` | `unregistered` | `keeper`;
+    /// `market::oauth::end`). `no_refresh_token` on a server that offers `offline_access` was fixed in 2.61.3.
+    ConnectorSignInEnded,
     /// A task's turn couldn't go on until the user signs in to its agent, so it waits for them (`agent`, `source`).
     WorkNeedsSignIn,
     /// A new bot's agent said it isn't signed in, so its chat asks to sign in before the first message (`agent`;
@@ -693,6 +697,7 @@ impl Event {
             Self::LoginProfileSetupFailed => "login_profile_setup_failed",
             Self::ProjectMcpFailed => "project_mcp_failed",
             Self::ConnectorUnavailable => "connector_unavailable",
+            Self::ConnectorSignInEnded => "connector_sign_in_ended",
             Self::WorkNeedsSignIn => "work_needs_sign_in",
             Self::SignInAskedBeforeFirst => "sign_in_asked_before_first",
             Self::ConnectionRequestExpired => "connection_request_expired",

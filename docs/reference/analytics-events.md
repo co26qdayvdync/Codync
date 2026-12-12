@@ -300,6 +300,7 @@ host answers and sends it once the host is up.
 | `connector_removed` | host | `removeConnector` | — |
 | `connector_updated` | host | `updateConnector`, whether or not the edit was saved; a remote edit can remain saved when verification reports `failed` / `wont_start` | `outcome` (`ready`: verification passed, including a retry of unchanged remote settings; `saved`: name or description only; `failed`); on failure `error` (`invalid`, `refused`, `wont_start`, `conflict`, `other`). Never the connector, its fields, values or the error's message |
 | `connector_signin_started` | host | `connectorSignIn` | — |
+| `connector_sign_in_ended` | host | `connectorTarget` (a remote connector's bridge, before each message) when the sign-in just ended on its own and the connector now shows as signed out | `connector` (catalog name or `custom`), `reason` (`no_refresh_token`: its token expired or was refused and the server never gave a refresh token, which a server that issues them only for `offline_access` did before 2.61.3; `revoked`: the server refused the refresh token, e.g. PostHog's `invalid_grant`; `unregistered`: it dropped Codync's client; `keeper`: a Codync Cloud computer's keeper couldn't renew it). Never the URL or a token |
 | `skill_installed` | host | `installSkill` | `custom` |
 | `skill_removed` | host | `removeSkill` | — |
 | `skill_written` | host | A bot's `save_skill` (`chatCall`) | `change` (`new`/`update`) |

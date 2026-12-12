@@ -121,6 +121,25 @@ when the bot's agent has started again on the new revision, as above).
 On managed computers, the keeper record also carries this revision. A path-only or query-only URL edit retires old grants even when the origin and header values stay the same; metadata-only edits and unchanged URL retries keep them. A keeper from before the field refuses it. It still gets the revision already saved, without the field, as it always did (another connector saved, a 1Password reference resolved), but an edit to a new revision fails with "this computer's keeper is out of date: update Codync on this computer first": saved without the revision, that keeper's live grants could carry the new secret to the old URL.
 
 See [remote edit details](../guides/connector-verification.md#editing-a-custom-remote-connector).
+
+## Remote sign-in lifetime
+
+A remote connector's OAuth sign-in (`host/src/market/oauth.rs`) asks for the scopes the MCP server's resource
+metadata lists, plus `offline_access` (with `prompt=consent`, OpenID Connect §11) when the authorization server
+offers it and the list lacks it (MCP SEP-2207). Some servers give a refresh token only for that scope (Ory Hydra,
+behind Composio); without it the sign-in ended with its first access token, about an hour later. The bridge
+(`codync-host mcp remote`) asks the host for the URL and a fresh token before every message; a token a minute from
+expiring, or one the server just answered 401 to, is renewed with the refresh token, one renewal at a time per host.
+A token with no refresh token is used until it expires. The sign-in ends, and the connector shows as signed out until
+the user signs in again, when there is no refresh token left to use, the server refuses the refresh token
+(`invalid_grant`…), or it no longer knows Codync's client (its registration is then dropped too). Each end is logged
+(`connector sign-in ended`) and reported as `connector_sign_in_ended` with its `reason`; a server that can't be reached
+or answers 5xx keeps the sign-in. The agent reads "Sign in to … in Extensions first." and can ask with
+`request_connection`.
+
+PostHog (`oauth.posthog.com`) rotates refresh tokens: each refresh returns a new one, and the old one used more than
+two minutes later revokes every token of that sign-in (`REFRESH_TOKEN_REUSE_PROTECTION`); its access tokens last an
+hour and an unused refresh token 30 days. A `revoked` end on PostHog is that, or a sign-in ended on PostHog's side.
 Registry connectors are still refused.
 
 ## Conversation requests

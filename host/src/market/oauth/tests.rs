@@ -101,8 +101,52 @@ async fn a_refresh_names_the_resource() {
 #[tokio::test]
 async fn a_revoked_grant_signs_out() {
     let store = expired_with(|_| (400, json!({"error": "invalid_grant"}))).await;
-    assert!(target(&store, "notes", false).await.is_err());
+    let err = target(&store, "notes", false).await.unwrap_err();
     assert!(!saved(&store).signed_in());
+    let ended = err.downcast_ref::<SignInEnded>().expect("an ended sign-in says why");
+    assert_eq!(ended.reason, Ended::Revoked);
+    assert_eq!(ended.connector, "custom");
+    assert_eq!(err.to_string(), "Sign in to Notes in Extensions first.");
+}
+
+/// `notes` signed in until `expires_at` without a refresh token, as a server that gives none answers.
+fn without_refresh_token(expires_at: u64) -> Store {
+    let store = notes("http://127.0.0.1:1/token", expires_at);
+    market::update_connectors(&store, |all| {
+        all[0].oauth.as_mut().expect("oauth").refresh_token = None;
+        Ok(())
+    })
+    .unwrap();
+    store
+}
+
+#[tokio::test]
+async fn a_token_without_a_refresh_token_is_used_until_it_expires() {
+    let store = without_refresh_token(now() + EARLY / 2);
+    let t = target(&store, "notes", false).await.unwrap();
+    assert_eq!(t["headers"]["Authorization"], "Bearer old");
+    assert!(saved(&store).signed_in(), "a token that still worked was thrown away");
+}
+
+#[tokio::test]
+async fn an_expired_token_without_a_refresh_token_ends_the_sign_in() {
+    let store = without_refresh_token(1);
+    let err = target(&store, "notes", false).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<SignInEnded>().map(|e| e.reason), Some(Ended::NoRefreshToken));
+    assert!(!saved(&store).signed_in());
+}
+
+#[test]
+fn a_sign_in_asks_for_offline_access_when_the_server_offers_it() {
+    let hydra = json!({"scopes_supported": ["openid", "profile", "email", "offline_access"]});
+    let plain = json!({"scopes_supported": ["openid", "email"]});
+    // Composio: the resource names no scopes, its server offers offline_access.
+    assert_eq!(scopes(&json!({}), &hydra), ["offline_access"]);
+    assert_eq!(scopes(&json!({"scopes_supported": ["read"]}), &hydra), ["read", "offline_access"]);
+    assert_eq!(scopes(&json!({"scopes_supported": ["offline_access"]}), &hydra), ["offline_access"]);
+    // PostHog, Linear: unchanged.
+    assert_eq!(scopes(&json!({"scopes_supported": ["read", "write"]}), &plain), ["read", "write"]);
+    assert_eq!(scopes(&json!({}), &plain), [] as [&str; 0]);
 }
 
 #[tokio::test]
