@@ -68,8 +68,7 @@ with the host (`unshimmed`).
 - **As the host stops** (`leave_running`): a turn the next host would resume anyway (`resumes()`, marked in flight)
   is left running when nothing tying it to this process would be lost: no routine run, compaction, joined steer or
   turn of the agent's own, no stop the user (or a rewind) asked for that the agent hasn't answered yet (`cancel`: the
-  next host wouldn't know of it and would let the turn go on, so the agent stops with this host and its in-flight
-  mark is cleared, so the turn isn't resumed either), no prompt still to go out (`opening`), no switch waiting for the turn to end (`restart_after_turn`: another agent, model or
+  next host wouldn't know of it and would let the turn go on, so the agent stops with this host), no prompt still to go out (`opening`), no switch waiting for the turn to end (`restart_after_turn`: another agent, model or
   folder, or a stale process that can't reopen its session), and no keeper grants. The actor flushes what it streamed, detaches (`ack`: the line before
   the first message still unread in its inbox) and saves a record (`agent.kept.<bot>` in kv) with the socket, the
   turn's `session/prompt` id and its number in the chat (messages queued meanwhile hold the ones after it), the
@@ -105,6 +104,8 @@ with the host (`unshimmed`).
   `session/prompt` answer, and the turn goes on with what the agent says next (a thread's task finishes and reports
   once, as if nothing happened). An idle record is taken the same way (`take_idle`), with no turn: what the agent
   said meanwhile (a background command's end, a request) is replayed to this host.
+- A turn the user stopped as the host stops loses its in-flight mark, shim or not, so no host resumes what the user
+  stopped (`leave_running`).
 - Messages the user queued behind a turn stay `queued` across the restart: once the actors run, the next host hands
   each to its bot again, oldest first, behind whatever the bot takes over or resumes (`messages::hand_on_queued`,
   reported as `queued_message_restored`). Only one with nothing to run in (its bot gone, a thread whose task ended) is
