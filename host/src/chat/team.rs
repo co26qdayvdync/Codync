@@ -628,12 +628,18 @@ impl Starting {
             self.hub.assistant.started(request);
         }
         if let Some((entry, target_name)) = &self.lift {
-            if let Some(mut e) = self.hub.store.entry(entry) {
+            // A Stop can end the notice between its recipient taking it up and this running: `taken_up` applies what
+            // taking it up tells the others before it checks the request is still open. Only a notice still queued
+            // says it is being worked on, as `conversation::started` only moves a queued request.
+            let _ = self.hub.edit_entry(entry, |e| {
+                if e.data["status"] != json!(RequestStatus::Queued) {
+                    return Ok(false);
+                }
                 let heading = e.data["heading"].as_str().unwrap_or("Bot request");
                 e.data["text"] = format!("{heading}\n{target_name} is working on it.").into();
                 e.data["status"] = json!(RequestStatus::Sent);
-                self.hub.set_entry(entry, &e.data);
-            }
+                Ok(true)
+            });
         } else if let Some(entry) = &self.entry {
             conversation::started(&self.hub, entry);
         }

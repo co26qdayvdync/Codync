@@ -1376,6 +1376,49 @@ async fn stopping_a_started_lead_notice_keeps_its_review() {
     f.shutdown().await;
 }
 
+/// A Stop that lands between a lead's notice being taken up and the notice saying so leaves it ended. `taken_up`
+/// applies what taking a request up tells the others before it checks the request is still open, so the lift write
+/// must not say a stopped notice is being worked on over its cancellation.
+#[tokio::test]
+async fn a_lead_notice_stopped_while_it_starts_is_not_said_to_be_working() {
+    let f = Fixture::new();
+    let heading = "Refusal 7: the lead's notice";
+    let notice = |status: RequestStatus, turn: i64| {
+        f.hub
+            .add_entry(
+                &Lane::main("a"),
+                EntryKind::Notice,
+                turn,
+                &json!({"heading": heading, "text": heading, "style": "info", "status": status}),
+            )
+            .expect("a notice entry")
+    };
+    let lift = |entry: &crate::store::Entry| Starting {
+        hub: f.hub.clone(),
+        release: None,
+        assistant: None,
+        entry: None,
+        lift: Some((entry.id.clone(), "Ada".to_owned())),
+    };
+
+    // The turn was taken up, then a Stop ended the notice, then what taking it up tells the others ran.
+    let stopped = notice(RequestStatus::Queued, 1);
+    finish_entry(&f.hub, &stopped.id, RequestStatus::Cancelled, "Cancelled before execution.", None);
+    lift(&stopped).apply();
+    let after = f.hub.store.entry(&stopped.id).expect("the notice").data;
+    assert_eq!(after["status"], "cancelled");
+    let text = after["text"].as_str().unwrap_or_default();
+    assert!(!text.contains("is working on it."), "a stopped notice is not said to be worked on: {text}");
+    assert!(text.contains("Cancelled before execution."), "its cancellation is still there: {text}");
+
+    // A notice still queued says it is being worked on, exactly as before.
+    let queued = notice(RequestStatus::Queued, 2);
+    lift(&queued).apply();
+    let after = f.hub.store.entry(&queued.id).expect("the notice").data;
+    assert_eq!(after["status"], "sent");
+    assert_eq!(after["text"], format!("{heading}\nAda is working on it."));
+}
+
 /// The lead's first agent exits and the fallback finishes the notice. Approving during that turn has to
 /// still be there afterwards. Dropping the notice as never started deletes the permit, and the sender's
 /// wake then finds no review and skips the send.
