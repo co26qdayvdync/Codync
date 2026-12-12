@@ -445,9 +445,9 @@ impl Actor {
     /// ([`Self::left_running`]). Whether the thread's task goes on in this session: with that, or asked for its report
     /// ([`Held::Background`]).
     pub(super) fn finish_turn(&mut self, done: &Done, left: Option<&Left>) -> bool {
-        if self.turn.is_none() {
+        let Some(turn) = self.turn else {
             return false;
-        }
+        };
         // A compaction is no use of the session: the agent still stops on the clock of the last turn before it.
         let compaction = self.compacting.is_some();
         self.after_turn(done);
@@ -631,11 +631,17 @@ impl Actor {
         let held_back = final_text.is_none() && matches!(reacted, Reacted::Refused);
         // A turn the host started that found nothing worth saying (a follow-up's `(pass)`): the same.
         let passed = final_text.is_none() && host_turn.is_some();
+        // Its card already said the user is needed, so the turn that asked doesn't also say it is done.
+        let asks = goes_on == Some(Held::Choice) || self.card_waits(turn);
         if !self.stop_requested
             && !grouped
             && host_turn.is_none_or(HostTurn::alerts)
             && let Some(kind) = turn_alert(failed, &stop_reason, more || held_back || passed)
         {
+            if asks && kind == AlertKind::Done {
+                analytics::alert_skipped(&self.hub, kind);
+                return waits;
+            }
             let body = final_text.unwrap_or_else(|| match (kind, reacted) {
                 (AlertKind::Done, Reacted::With(emoji)) => format!("Reacted {emoji} to your message"),
                 (AlertKind::Done, _) => "Finished.".into(),
@@ -648,6 +654,17 @@ impl Actor {
 }
 
 impl Actor {
+    /// Whether a choice card raised in turn `turn` of this conversation still waits on the user.
+    fn card_waits(&self, turn: i64) -> bool {
+        match self.hub.store.waiting_cards(&self.cfg.id) {
+            Ok(cards) => cards.iter().any(|c| c.turn == turn && c.data["decision"] == true),
+            Err(error) => {
+                tracing::warn!(error = format!("{error:#}"), "couldn't read the chat's waiting cards");
+                false
+            }
+        }
+    }
+
     /// Says why the running turn ended early; `stopReason` tells scripts (`codync-host send`) without the words.
     fn stop_notice(&self, text: &str, reason: &str) {
         self.notice_data(json!({"text": text, "style": NoticeStyle::Info, "stopReason": reason}));
