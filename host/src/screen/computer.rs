@@ -204,6 +204,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_screen_off_refuses_a_bot_only_where_codync_screen_does_the_work() {
+        let (hub, dir) = hub_with_mika(false);
+        hub.screen.set_enabled(&hub.store, false).await.unwrap();
+        assert_eq!(hub.screen.state()["computerUse"], !through_screen());
+        // Where the host runs the driver itself the call would go on to start it, so only the refusal is called.
+        if through_screen() {
+            let refused = computer(&hub, "mika", "list_windows", json!({})).await.expect_err("refused").to_string();
+            assert!(refused.starts_with("Remote screen is turned off on this computer."), "{refused}");
+            assert!(hub.screen.state()["agentBot"].is_null(), "it never took the computer");
+            hub.screen.set_enabled(&hub.store, true).await.unwrap();
+            assert_eq!(hub.screen.state()["computerUse"], false, "on, but Codync Screen isn't running");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_plan_thread_may_only_look_at_the_computer() {
         let (hub, dir) = hub_with_mika(true);
         for name in ["click", TYPE_LOGIN] {
