@@ -535,6 +535,9 @@ pub enum Event {
     NetworkFailed,
     /// A bot's mode didn't reach one of its sessions (`ApprovalsStage`): a thread, or a running turn's mode.
     ApprovalsSyncFailed,
+    /// A message the user queued behind a turn as the last host stopped went to its bot from the next host, or
+    /// couldn't (`QueuedRestore`).
+    QueuedMessageRestored,
     /// One of Codync's own actions a bot asked for (a dev server, a team change) went ahead by its mode or waited on a
     /// card (`OwnAction`, `Approved`).
     OwnActionApproval,
@@ -822,6 +825,7 @@ impl Event {
             Self::NetworkChanged => "network_changed",
             Self::NetworkFailed => "network_failed",
             Self::ApprovalsSyncFailed => "approvals_sync_failed",
+            Self::QueuedMessageRestored => "queued_message_restored",
             Self::OwnActionApproval => "own_action_approval",
             Self::NetworkSession => "network_session",
             Self::AssistantClient => "assistant_client",

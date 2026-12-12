@@ -165,6 +165,10 @@ impl Actor {
             self.leave_turn().await
         };
         let Err(why) = left else { return true };
+        if matches!(why, Unkept::Tied(Tie::Cancel)) && !idle {
+            // What the user stopped ends with this host: the next one doesn't resume it.
+            self.set_inflight(false);
+        }
         // A thread whose task still works loses it with the agent (`work::pick_up` fails it as cut off).
         let task = self.task_works();
         tracing::info!(bot = %self.cfg.id, why = why.name(), idle, task, "the agent stops with the host");
@@ -176,6 +180,9 @@ impl Actor {
     async fn leave_turn(&mut self) -> Result<(), Unkept> {
         let tie = if !self.resumes() {
             Some(Tie::NotResumable)
+        } else if self.stop_requested || self.cancel_deadline.is_some() {
+            // The user stopped it (or a rewind did): the next host would let it go on.
+            Some(Tie::Cancel)
         } else if self.compacting.is_some() {
             Some(Tie::Compaction)
         } else if self.agent_turn.is_some() {
@@ -209,25 +216,17 @@ impl Actor {
 
     /// What ties an agent no turn runs on to this process ([`Self::leave_idle`]), if anything.
     fn idle_tie(&self, conn: &Conn) -> Option<Tie> {
-        if !self.perms.is_empty() || !self.asked.is_empty() {
-            Some(Tie::Card)
-        } else if self.active_group.is_some() || self.active_workflow.is_some() {
-            Some(Tie::Request)
-        } else if self.compacting.is_some() {
-            Some(Tie::Compaction)
-        } else if self.agent_turn.is_some() {
-            Some(Tie::AgentTurn)
-        } else if self.held_done.is_some() || !self.steers_in_flight.is_empty() {
-            Some(Tie::Steer)
-        } else if self.cancel_deadline.is_some() {
-            Some(Tie::Cancel)
-        } else if self.restart_after_turn || self.restart_before_turn || conn.spent {
-            Some(Tie::Restart)
-        } else if conn.opening {
-            Some(Tie::Opening)
-        } else {
-            None
-        }
+        idle_tie(&IdleWaits {
+            cards: !self.perms.is_empty() || !self.asked.is_empty(),
+            request: self.active_group.is_some() || self.active_workflow.is_some(),
+            ceiling: self.hub.ceilings.holds(&self.cfg.id),
+            compaction: self.compacting.is_some(),
+            agent_turn: self.agent_turn.is_some(),
+            steer: self.held_done.is_some() || !self.steers_in_flight.is_empty(),
+            cancel: self.cancel_deadline.is_some(),
+            restart: self.restart_after_turn || self.restart_before_turn || conn.spent,
+            opening: conn.opening,
+        })
     }
 
     /// Leaves an agent no turn runs on, in the bot's own session, unless something waits on this process: a card, a
@@ -304,6 +303,41 @@ impl Actor {
     }
 }
 
+/// What waits on this process for an agent no turn runs on ([`idle_tie`]).
+#[derive(Default)]
+struct IdleWaits {
+    /// A card or question waiting on the user.
+    cards: bool,
+    /// A group turn or a workflow step it answers.
+    request: bool,
+    /// A network rule's ceiling over the work it goes on with: memory only, so the next host would answer its requests
+    /// under the bot's own mode.
+    ceiling: bool,
+    compaction: bool,
+    agent_turn: bool,
+    steer: bool,
+    cancel: bool,
+    restart: bool,
+    opening: bool,
+}
+
+/// What of `w` ties the agent to this process, if anything; the first that does.
+fn idle_tie(w: &IdleWaits) -> Option<Tie> {
+    [
+        (w.cards, Tie::Card),
+        (w.request, Tie::Request),
+        (w.ceiling, Tie::Ceiling),
+        (w.compaction, Tie::Compaction),
+        (w.agent_turn, Tie::AgentTurn),
+        (w.steer, Tie::Steer),
+        (w.cancel, Tie::Cancel),
+        (w.restart, Tie::Restart),
+        (w.opening, Tie::Opening),
+    ]
+    .into_iter()
+    .find_map(|(holds, tie)| holds.then_some(tie))
+}
+
 /// The kept session's modes and Fast mode option, as the last host held them: the agent doesn't list them again.
 /// The bot's mode counts as set on it only while it is still `mode`, the one the bot works in now.
 fn hold_session_options(conn: &mut Conn, kept: &Kept, mode: Option<&str>) {
@@ -368,5 +402,11 @@ mod tests {
         assert_eq!(at(0), now, "no turn recorded");
         assert_eq!(now.duration_since(at(1_000_000 - 420_000)), Duration::from_mins(7));
         assert_eq!(at(1_000_000 + 60_000), now, "a turn in the future, from a clock that moved back");
+    }
+
+    #[test]
+    fn an_idle_agent_under_a_network_rules_ceiling_stops_with_the_host() {
+        assert_eq!(idle_tie(&IdleWaits::default()), None);
+        assert_eq!(idle_tie(&IdleWaits { ceiling: true, ..IdleWaits::default() }), Some(Tie::Ceiling));
     }
 }

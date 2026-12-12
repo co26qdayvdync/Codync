@@ -578,15 +578,25 @@ impl Store {
         Ok(st.query_map([], row_entry)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Permission and choice cards left `pending` (and sends left `queued`) by a crash or restart
-    /// can never be honored; returns how many were closed out. Requests between bots are left to
-    /// `chat::team::restart`, which sends them again or tells their senders.
+    /// The user's messages left `queued` behind a turn by the last host, oldest first: the next host hands them to
+    /// their bots again (`chat::messages::hand_on_queued`), since the queue itself lived in the last one's memory.
+    pub fn queued_at_start(&self) -> Result<Vec<Entry>> {
+        let c = self.db.locked();
+        let mut st = c.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM entries WHERE kind = 'user' AND json_extract(data, '$.status') = 'queued'
+              ORDER BY seq"
+        ))?;
+        Ok(st.query_map([], row_entry)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Permission and choice cards left `pending` by a crash or restart can never be honored; returns how many were
+    /// closed out. The user's queued messages stay queued ([`Self::queued_at_start`]); requests between bots are left
+    /// to `chat::team::restart`, which sends them again or tells their senders.
     pub fn expire_pending(&self) -> Result<Expired> {
         let ids: Vec<String> = {
             let c = self.db.locked();
             let mut st = c.prepare(&format!(
                 "SELECT id FROM entries WHERE {OPEN_CARD}
-                  OR (kind = 'user' AND json_extract(data, '$.status') = 'queued')
                   OR (kind = 'notice' AND json_extract(data, '$.delegationId') IS NOT NULL
                       AND json_extract(data, '$.status') IN ('queued', 'sent'))"
             ))?;
@@ -610,8 +620,6 @@ impl Store {
                     let heading = e.data["heading"].as_str().unwrap_or("Bot request");
                     e.data["text"] = format!("{heading}\n{INTERRUPTED}").into();
                     e.data["style"] = "error".into();
-                    "failed"
-                } else if e.kind == EntryKind::User.as_str() {
                     "failed"
                 } else {
                     "expired"
@@ -743,14 +751,18 @@ mod tests {
     }
 
     #[test]
-    fn restart_expires_pending_cards_and_queued_sends() {
+    fn restart_expires_pending_cards_but_keeps_queued_messages_for_the_next_host() {
         let s = temp_store();
         s.insert_entry(&Lane::main("b1"), EntryKind::Permission, 1, &serde_json::json!({"status": "pending"})).unwrap();
-        let q =
+        let first =
             s.insert_entry(&Lane::main("b1"), EntryKind::User, 2, &serde_json::json!({"status": "queued"})).unwrap();
+        let second =
+            s.insert_entry(&Lane::main("b2"), EntryKind::User, 1, &serde_json::json!({"status": "queued"})).unwrap();
         s.insert_entry(&Lane::main("b1"), EntryKind::User, 1, &serde_json::json!({"status": "sent"})).unwrap();
-        assert_eq!(s.expire_pending().unwrap().closed, 2);
-        assert_eq!(s.entry(&q.id).unwrap().data["status"], "failed");
+        assert_eq!(s.expire_pending().unwrap().closed, 1);
+        assert_eq!(s.entry(&first.id).unwrap().data["status"], "queued");
+        let queued: Vec<String> = s.queued_at_start().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(queued, [first.id, second.id], "oldest first");
         assert_eq!(s.expire_pending().unwrap().closed, 0, "idempotent");
     }
 

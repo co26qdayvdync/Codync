@@ -1,6 +1,7 @@
 //! The user's messages in a chat: typed (`send`) or relayed from a voice call (`chat::calls`).
 
 use crate::agent::bot::Cmd;
+use crate::analytics;
 use crate::hub::Hub;
 use crate::store::{BotConfig, Entry, EntryKind, Lane};
 use anyhow::{Result, anyhow};
@@ -71,6 +72,44 @@ pub fn hand_on(hub: &Arc<Hub>, cfg: &BotConfig, e: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// At host start, once the bots' actors run: the user's messages the last host left queued behind a turn go to their
+/// bots again, oldest first, each behind whatever its bot takes over or resumes. One with no chat to run in (its bot
+/// gone, a thread whose task ended) is marked failed, as every queued message was before.
+pub fn hand_on_queued(hub: &Arc<Hub>) {
+    let queued = hub.store.queued_at_start().unwrap_or_else(|error| {
+        tracing::warn!(error = format!("{error:#}"), "couldn't read the queued messages");
+        Vec::new()
+    });
+    for e in queued {
+        let outcome = hand_on_again(hub, &e);
+        if !matches!(outcome, analytics::QueuedRestore::Sent) {
+            let mut data = e.data.clone();
+            data["status"] = "failed".into();
+            hub.set_entry(&e.id, &data);
+        }
+        analytics::queued_message_restored(hub, outcome);
+    }
+}
+
+/// [`hand_on_queued`] for one message.
+fn hand_on_again(hub: &Hub, e: &Entry) -> analytics::QueuedRestore {
+    let Some(cfg) = hub.store.bot(&e.bot_id).ok().flatten().filter(|row| !row.deleted).map(|row| row.config) else {
+        return analytics::QueuedRestore::NoBot;
+    };
+    if cfg.is_thread() && crate::chat::work::card_task(&hub.store, &cfg).is_none() {
+        return analytics::QueuedRestore::TaskEnded;
+    }
+    let prompt = crate::chat::prompt::of_entry(hub, &cfg, e);
+    let sent = hub.send_cmd(&cfg.id, Cmd::Send { lane: Lane::main(&cfg.id), entry_id: e.id.clone(), text: prompt });
+    match sent {
+        Ok(()) => analytics::QueuedRestore::Sent,
+        Err(error) => {
+            tracing::warn!(bot = %cfg.id, error = format!("{error:#}"), "couldn't hand on a queued message");
+            analytics::QueuedRestore::NoBot
+        }
+    }
+}
+
 /// `skill_command_sent` for a user's message that names skills the bot (a group: any of its members) has on, or its
 /// agent's own skills later in the text (a warning too when one's file is gone).
 fn report_skills(hub: &Hub, cfg: &BotConfig, e: &Entry) {
@@ -90,5 +129,5 @@ fn report_skills(hub: &Hub, cfg: &BotConfig, e: &Entry) {
     if asked.agent_skills_missing > 0 {
         tracing::warn!(bot = %cfg.id, missing = asked.agent_skills_missing, "the agent's skill files are gone; sent as text");
     }
-    crate::analytics::skill_command_sent(hub, asked);
+    analytics::skill_command_sent(hub, asked);
 }
