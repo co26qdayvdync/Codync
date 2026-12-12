@@ -11,7 +11,7 @@ use crate::chat::work::{self, Failure, Outcome, Source};
 use crate::hub::BotStatus;
 use crate::prompt::{Element, NoteKind, Tag, note};
 use crate::remote::push::{self, AlertKind};
-use crate::store::{BotConfig, EntryKind, Lane, now_ms};
+use crate::store::{BotConfig, Entry, EntryKind, Lane, now_ms};
 use anyhow::{Result, anyhow};
 use codync_agent::acp::{self, Incoming, StopReason};
 use serde_json::{Value, json};
@@ -654,10 +654,12 @@ impl Actor {
 }
 
 impl Actor {
-    /// Whether a choice card raised in turn `turn` of this conversation still waits on the user.
+    /// Whether a choice card raised in turn `turn` of this conversation still waits on the user. A thread's card in
+    /// its bot's chat is numbered with that chat's turn (`add_for_user`) and isn't the turn's own.
     fn card_waits(&self, turn: i64) -> bool {
+        let own = |c: &Entry| c.turn == turn && c.data["decision"] == true && c.data["thread"].is_null();
         match self.hub.store.waiting_cards(&self.cfg.id) {
-            Ok(cards) => cards.iter().any(|c| c.turn == turn && c.data["decision"] == true),
+            Ok(cards) => cards.iter().any(own),
             Err(error) => {
                 tracing::warn!(error = format!("{error:#}"), "couldn't read the chat's waiting cards");
                 false
