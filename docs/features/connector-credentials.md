@@ -121,6 +121,7 @@ when the bot's agent has started again on the new revision, as above).
 On managed computers, the keeper record also carries this revision. A path-only or query-only URL edit retires old grants even when the origin and header values stay the same; metadata-only edits and unchanged URL retries keep them. A keeper from before the field refuses it. It still gets the revision already saved, without the field, as it always did (another connector saved, a 1Password reference resolved), but an edit to a new revision fails with "this computer's keeper is out of date: update Codync on this computer first": saved without the revision, that keeper's live grants could carry the new secret to the old URL.
 
 See [remote edit details](../guides/connector-verification.md#editing-a-custom-remote-connector).
+Registry connectors are still refused.
 
 ## Remote sign-in lifetime
 
@@ -135,12 +136,14 @@ the user signs in again, when there is no refresh token left to use, the server 
 (`invalid_grant`…), or it no longer knows Codync's client (its registration is then dropped too). Each end is logged
 (`connector sign-in ended`) and reported as `connector_sign_in_ended` with its `reason`; a server that can't be reached
 or answers 5xx keeps the sign-in. The agent reads "Sign in to … in Extensions first." and can ask with
-`request_connection`.
+`request_connection`. On a Codync Cloud computer the keeper holds the tokens and renews them itself
+(`host/src/keeper/proxy.rs`), as early, and a token with no refresh token there too only once it has expired; once
+the keeper drops a sign-in it can't renew, the host's next `connectorTarget` after a 401 signs it out with reason
+`keeper`.
 
 PostHog (`oauth.posthog.com`) rotates refresh tokens: each refresh returns a new one, and the old one used more than
 two minutes later revokes every token of that sign-in (`REFRESH_TOKEN_REUSE_PROTECTION`); its access tokens last an
 hour and an unused refresh token 30 days. A `revoked` end on PostHog is that, or a sign-in ended on PostHog's side.
-Registry connectors are still refused.
 
 ## Conversation requests
 
