@@ -77,8 +77,11 @@ it changes and restores it from the database at start, however the last host die
 
 1. **The database is the source of truth; memory is a cache.** State is written in the same step that changes it, not
    when the host stops. A new host restores from the database whether the old one stopped cleanly, crashed or lost
-   power. A clean stop adds only what a live connection needs at that moment (the shim's `ack`, written as the host
-   detaches).
+   power. Adopting after a crash needs the connection's checkpoints in the row too: the shim's `socket` is written
+   when the agent starts (else restore step 3 stops a shim no row names), and the handled-line number (`ack`) is
+   written with the actor state it produced, before the host acknowledges those lines to the shim (the shim drops
+   acknowledged lines and can't move its acknowledgment back). A clean stop only writes the final `ack` as it
+   detaches.
 2. **One mechanism, not one table.** Every piece of handoff state goes through the same interface, with a schema
    version and upgrade steps. Each lives in the table that fits it: per-bot actor state in one table, cards in
    `entries`, the network outbox in its own.
@@ -175,8 +178,10 @@ actions(id TEXT PRIMARY KEY, bot TEXT, kind TEXT, version INTEGER, payload TEXT,
 - **State machine:** `pending → approved → executing → done`, or `pending → denied`, or `pending → expired`, or
   `executing → failed`. Each transition is one `UPDATE … WHERE state = <from>`, so two hosts (or a double tap) can't both
   move it.
-- **The MCP call becomes submit, then wait.** `own_action::approve` inserts the row (`call` = the MCP call's id, so a
-  call retried after a restart finds its row instead of making a second card). It shows the card, then waits on the
+- **The MCP call becomes submit, then wait.** `own_action::approve` inserts the row (`call` = a key the bridge
+  makes fresh for each tool call, a random UUID, and reuses only when it retries that same call; never the MCP
+  request id, which each connection numbers on its own, so two bots' calls could share one). A call retried after a
+  restart finds its row instead of making a second card. It shows the card, then waits on the
   row. The bridge's `host_call` treats a reset connection like a refused one for this method: it reconnects and waits
   on the same `call` (`awaitAction`), until the row is final or the deadline passes. A tool call made a moment before
   the restart gets its answer from the next host.
@@ -209,7 +214,7 @@ record is read once through an upgrade arm, then deleted.
 
 | Today | Becomes |
 | --- | --- |
-| `Kept` written at shutdown into `kv agent.kept.<bot>` | The actor row (`Durable` kind `actor`), written as it changes; the shutdown write adds only `socket`/`ack` as the host detaches. Version 1's upgrade arm reads an `agent.kept.*` row from a host before the change, then removes it |
+| `Kept` written at shutdown into `kv agent.kept.<bot>` | The actor row (`Durable` kind `actor`), written as it changes; `socket` written as the agent starts and `ack` with each state write; the shutdown write adds only the final `ack` as the host detaches. Version 1's upgrade arm reads an `agent.kept.*` row from a host before the change, then removes it |
 | `turn.inflight.<bot>` string mark | A field of the actor row (`turn: {started, follow_up, origin}`); `origin` also carries `host_turn`/`task_source`, so a resumed turn knows what it was |
 | `#[serde(default)]` on new `Kept` fields | `VERSION` + an `upgrade` arm per change |
 | `Conn::modes_unread` (a record from before #948) | An upgrade arm that marks modes unknown. It stays only as long as a released host can have written such a record |
