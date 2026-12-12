@@ -519,27 +519,32 @@ impl MessageLifetime {
 
     /// Gives a local sender's place (`Requests::reserve_message_in`) back: from now on the recipient takes it up.
     fn start(&mut self) {
-        if !std::mem::replace(&mut self.started, true)
-            && let Back::Local { sender, .. } = &self.back
-        {
-            self.hub.team.release_message(sender);
-        }
-        if let Back::Assistant { request } = &self.back {
-            self.hub.assistant.started(request);
-        }
-        if let Some(entry) = &self.entry {
-            if matches!(self.back, Back::Lift(_)) {
-                // A lead's hop-review notice has no conversation record: its own entry in the lead's chat says it is
-                // being worked on.
-                if let Some(mut e) = self.hub.store.entry(entry) {
-                    let heading = e.data["heading"].as_str().unwrap_or("Bot request");
-                    e.data["text"] = format!("{heading}\n{} is working on it.", self.target_name).into();
-                    e.data["status"] = json!(RequestStatus::Sent);
-                    self.hub.set_entry(entry, &e.data);
-                }
-            } else {
-                conversation::started(&self.hub, entry);
-            }
+        self.mark_started().apply();
+    }
+
+    /// Marks the request taken up. What that tells the others (the sender's place, the assistant, the conversation)
+    /// comes back to run once the open requests' lock is let go: it takes that lock and writes entries.
+    fn mark_started(&mut self) -> Starting {
+        let first = !std::mem::replace(&mut self.started, true);
+        // A lead's hop-review notice has no conversation record: its own entry in the lead's chat says it is being
+        // worked on, where every other entry tells its conversation it started.
+        let (entry, lift) = match (&self.entry, &self.back) {
+            (Some(entry), Back::Lift(_)) => (None, Some((entry.clone(), self.target_name.clone()))),
+            (Some(entry), _) => (Some(entry.clone()), None),
+            (None, _) => (None, None),
+        };
+        Starting {
+            hub: self.hub.clone(),
+            release: match &self.back {
+                Back::Local { sender, .. } if first => Some(sender.clone()),
+                _ => None,
+            },
+            assistant: match &self.back {
+                Back::Assistant { request } => Some(request.clone()),
+                _ => None,
+            },
+            entry,
+            lift,
         }
     }
 
@@ -597,6 +602,40 @@ impl MessageLifetime {
             Back::Assistant { request } => assistant::answered(&self.hub, request, outcome),
             // A lead's hop-review notice wakes no sender: its review moves through the hop-review tools.
             Back::Lift(_) => {}
+        }
+    }
+}
+
+/// What taking a request up tells the others, run outside the open requests' lock (`MessageLifetime::mark_started`).
+/// Each step is a no-op once the request ended, so a Stop that came first leaves it ended.
+struct Starting {
+    hub: Arc<Hub>,
+    /// The local sender whose place goes back.
+    release: Option<String>,
+    /// The assistant's request it answers.
+    assistant: Option<String>,
+    entry: Option<String>,
+    /// A lead's hop-review notice: its own entry and the name that says who is working on it.
+    lift: Option<(String, String)>,
+}
+
+impl Starting {
+    fn apply(self) {
+        if let Some(sender) = &self.release {
+            self.hub.team.release_message(sender);
+        }
+        if let Some(request) = &self.assistant {
+            self.hub.assistant.started(request);
+        }
+        if let Some((entry, target_name)) = &self.lift {
+            if let Some(mut e) = self.hub.store.entry(entry) {
+                let heading = e.data["heading"].as_str().unwrap_or("Bot request");
+                e.data["text"] = format!("{heading}\n{target_name} is working on it.").into();
+                e.data["status"] = json!(RequestStatus::Sent);
+                self.hub.set_entry(entry, &e.data);
+            }
+        } else if let Some(entry) = &self.entry {
+            conversation::started(&self.hub, entry);
         }
     }
 }
