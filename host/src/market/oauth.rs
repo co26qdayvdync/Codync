@@ -442,16 +442,16 @@ async fn fresh(store: &Store, c: &Connector, url: &str, o: &OAuth, stale: bool) 
 
 /// Trades the refresh token for a new access token. A server that can't answer now leaves the sign-in as is.
 async fn renew(store: &Store, c: &Connector, url: &str, o: &OAuth, stale: bool) -> Result<OAuth> {
-    // The old token still works until it expires.
-    let still_valid = !stale && o.expires_at.is_some_and(|t| t > now());
+    // The old token still works until it expires: asked each time, as a slow refresh can outlast it.
+    let still_valid = || !stale && o.expires_at.is_some_and(|t| t > now());
     let Some(refresh) = o.refresh_token.as_deref() else {
-        if still_valid {
+        if still_valid() {
             return Ok(o.clone());
         }
         return Err(end(store, c, Ended::NoRefreshToken)?);
     };
     let retry = || {
-        if still_valid {
+        if still_valid() {
             Ok(o.clone())
         } else {
             Err(anyhow!("Couldn't renew the sign-in to {}. Try again in a moment.", c.name))

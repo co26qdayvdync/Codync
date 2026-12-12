@@ -175,6 +175,23 @@ async fn a_token_about_to_expire_works_while_the_server_is_away() {
     assert!(target(&store, "notes", true).await.is_err(), "a token the server refused was sent again");
 }
 
+#[tokio::test]
+async fn a_token_that_expires_during_a_failed_refresh_is_not_sent() {
+    use axum::{Router, http::StatusCode, routing};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = notes(&format!("http://{}/token", listener.local_addr().unwrap()), now() + 1);
+    let router = Router::new().route(
+        "/token",
+        routing::post(|| async {
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert!(target(&store, "notes", false).await.is_err(), "a token that expired while the refresh waited was sent");
+    assert!(saved(&store).signed_in(), "a 503 signed the connector out");
+}
+
 #[test]
 fn refresh_answers_are_read_as_rfc_6749_says() {
     let read = |status: u16, v: Value| renewal(reqwest::StatusCode::from_u16(status).unwrap(), &v);
